@@ -603,8 +603,7 @@
     font-size: 12px; color: var(--text-2);
   }
   .map-legend i { font-style: normal; display: inline-flex; align-items: center; gap: 6px; }
-  .legend-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--blue); box-shadow: 0 0 8px var(--blue); }
-  .legend-dot.is-full { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+  .legend-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 8px var(--accent); }
   .legend-dot.is-v6 { background: var(--violet); box-shadow: 0 0 8px var(--violet); }
 
   .map-filters { display: flex; gap: 6px; flex-wrap: wrap; }

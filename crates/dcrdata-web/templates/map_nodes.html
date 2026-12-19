@@ -20,7 +20,6 @@
     </form>
     <div class="flex">
       <a class="btn {% if filter_net == "" %}active{% endif %}" href="/map/nodes?q={{ filter_q|urlencode }}">All</a>
-      <a class="btn {% if filter_net == "full" %}active{% endif %}" href="/map/nodes?net=full&q={{ filter_q|urlencode }}">Full Nodes</a>
       <a class="btn {% if filter_net == "ipv4" %}active{% endif %}" href="/map/nodes?net=ipv4&q={{ filter_q|urlencode }}">IPv4</a>
       <a class="btn {% if filter_net == "ipv6" %}active{% endif %}" href="/map/nodes?net=ipv6&q={{ filter_q|urlencode }}">IPv6</a>
       <a class="btn {% if filter_net == "onion" %}active{% endif %}" href="/map/nodes?net=onion&q={{ filter_q|urlencode }}">Tor</a>

@@ -1,5 +1,5 @@
 // dcrdata-rs — Zero-dependency dotted-continent equirectangular world map
-// Decred turquoise (full nodes), blue (IPv4 peers), and violet (IPv6 peers)
+// Decred turquoise (IPv4 nodes) and violet (IPv6 nodes)
 // with wheel zoom, drag pan, hover tooltips, and layer filter toggles.
 (function () {
   'use strict';
@@ -18,7 +18,7 @@
 
   const LON_MIN = -168, LON_MAX = 192, LAT_MIN = -56, LAT_MAX = 80;
   const NS = 'http://www.w3.org/2000/svg';
-  const TEAL = '#2ed6a1', BLUE = '#5ba8ff', VIOLET = '#9b8cff';
+  const TEAL = '#2ed6a1', VIOLET = '#9b8cff';
   const MAX_ZOOM = 6;
 
   let isLandCached = null;
@@ -62,7 +62,6 @@
 
     const nodes = allNodes.filter((n) => {
       if (!n || (n.lat === 0 && n.lon === 0)) return false;
-      if (filterMode === 'full') return Boolean(n.is_full_node);
       if (filterMode === 'v4') return n.net_type === 'ipv4';
       if (filterMode === 'v6') return n.net_type === 'ipv6';
       return true;
@@ -116,7 +115,7 @@
     }
 
     const markers = nodes.map((n) => {
-      const color = n.net_type === 'ipv6' ? VIOLET : (n.is_full_node ? TEAL : BLUE);
+      const color = n.net_type === 'ipv6' ? VIOLET : TEAL;
       const g = document.createElementNS(NS, 'g');
       g.style.cursor = 'pointer';
 
