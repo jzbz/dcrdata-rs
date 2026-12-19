@@ -27,7 +27,10 @@ use tracing::{debug, info, warn};
 
 pub use arti::ArtiDialer;
 pub use geo::{DEFAULT_GEO_TTL_SECS, GeoLocator};
-pub use ip::{canonical_key, encode_tor_v3_hostname, is_routable_ip};
+pub use ip::{
+    CrawlSeed, canonical_key, encode_tor_v3_hostname, is_routable_ip, is_valid_tor_v3_hostname,
+    parse_crawl_seeds,
+};
 pub use snapshot::{NetworkNode, NetworkSnapshot, NetworkSummary, RankedCount, build_snapshot};
 
 /// Maximum Tor v3 `.onion` candidates accepted from any single peer's `addrv2` reply.
@@ -84,6 +87,8 @@ pub struct CrawlerConfig {
     pub geo_asn_mmdb: Option<PathBuf>,
     /// Skip geolocation lookups (useful in offline tests).
     pub skip_geo: bool,
+    /// Explicit clearnet or Tor v3 `.onion` peer seeds added at the start of each crawl cycle.
+    pub seed_peers: Vec<CrawlSeed>,
 }
 
 impl CrawlerConfig {
@@ -107,6 +112,7 @@ impl CrawlerConfig {
             geo_city_mmdb: None,
             geo_asn_mmdb: None,
             skip_geo: false,
+            seed_peers: Vec::new(),
         }
     }
 }
@@ -164,6 +170,11 @@ impl NetworkCrawler {
         } else {
             None
         };
+        if onion.is_none() && cfg.seed_peers.iter().any(|s| s.net_type == "onion") {
+            warn!(
+                "configured .onion --crawl-seed entries will be skipped while Tor probing is disabled"
+            );
+        }
         let snap = Arc::new(ArcSwap::from_pointee(NetworkSnapshot::default()));
         let crawler = Self {
             cfg,
@@ -226,6 +237,22 @@ impl NetworkCrawler {
             }
         }
         let mut new_candidates_this_cycle = 0usize;
+        let default_port = self.cfg.network.default_p2p_port();
+
+        // 0. Seed from explicitly configured `--crawl-seed` / `DCRDATA_CRAWL_SEEDS` endpoints.
+        for seed in &self.cfg.seed_peers {
+            insert_candidate(
+                &mut nodes,
+                &mut subnet_counts,
+                &DiscoveredAddr {
+                    host: seed.host.clone(),
+                    port: seed.port.unwrap_or(default_port),
+                    net_type: seed.net_type,
+                },
+                now,
+                self.cfg.max_nodes,
+            );
+        }
 
         // 1. Seed from official HTTPS `dcrseeder` endpoints.
         if !*shutdown.borrow() {
@@ -253,7 +280,6 @@ impl NetworkCrawler {
         }
 
         // 2. Seed from official DNS seeds.
-        let default_port = self.cfg.network.default_p2p_port();
         let mut dns_shutdown = shutdown.clone();
         for seed in &self.cfg.network.params().dns_seeds {
             if *shutdown.borrow() {
@@ -1100,5 +1126,77 @@ mod tests {
             );
         }
         assert_eq!(v6_nodes.len(), MAX_ENDPOINTS_PER_SUBNET);
+    }
+
+    #[tokio::test]
+    async fn crawl_once_seeds_explicit_clearnet_and_onion_peers() {
+        let net = DcrNetwork::Simnet.currency_net();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let Some(Message::Version(v)) = read_wire(&mut sock, net).await else {
+                return;
+            };
+            write_wire(
+                &mut sock,
+                &Message::Version(MsgVersion {
+                    protocol_version: PROTOCOL_VERSION as i32,
+                    services: ServiceFlag::NODE_NETWORK,
+                    timestamp: v.timestamp,
+                    addr_you: NetAddress::default(),
+                    addr_me: NetAddress::default(),
+                    nonce: v.nonce.wrapping_add(1),
+                    user_agent: "/dcroxide:2.2.0(pre)/".into(),
+                    last_block: 4242,
+                    disable_relay_tx: false,
+                }),
+                net,
+            )
+            .await;
+            write_wire(&mut sock, &Message::VerAck, net).await;
+            while let Some(msg) = read_wire(&mut sock, net).await {
+                if matches!(msg, Message::GetAddr) {
+                    write_wire(
+                        &mut sock,
+                        &Message::AddrV2(MsgAddrV2 {
+                            addr_list: Vec::new(),
+                        }),
+                        net,
+                    )
+                    .await;
+                    break;
+                }
+            }
+        });
+
+        let pk: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_add(1));
+        let onion_host = encode_tor_v3_hostname(&pk).unwrap();
+
+        let dir = tempdir().unwrap();
+        let store = Arc::new(CrawlerStore::open(dir.path()).unwrap());
+        let mut cfg = CrawlerConfig::for_network(DcrNetwork::Simnet);
+        cfg.probe_timeout = Duration::from_secs(3);
+        cfg.addr_wait = Duration::from_millis(500);
+        cfg.skip_geo = true;
+        cfg.seed_peers = parse_crawl_seeds(&[peer_addr.to_string(), onion_host.clone()]).unwrap();
+
+        let (crawler, _snap) = NetworkCrawler::new(cfg, Arc::clone(&store)).unwrap();
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let snapshot = crawler.crawl_once(&stop_rx).await;
+
+        assert_eq!(snapshot.summary.total_reachable, 1);
+        assert_eq!(snapshot.nodes[0].key, peer_addr.to_string());
+        assert_eq!(snapshot.nodes[0].user_agent, "/dcroxide:2.2.0(pre)/");
+        assert_eq!(snapshot.nodes[0].start_height, 4242);
+
+        let persisted = store.load_nodes().unwrap();
+        let expected_onion_key = format!("{onion_host}:{}", DcrNetwork::Simnet.default_p2p_port());
+        assert!(
+            persisted
+                .iter()
+                .any(|n| n.key == expected_onion_key && n.net_type == "onion"),
+            "explicit .onion crawl seed must be persisted with network default port"
+        );
     }
 }

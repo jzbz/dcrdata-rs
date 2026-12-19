@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use dcrdata_crawler::{CrawlerConfig, NetworkCrawler};
+use dcrdata_crawler::{CrawlerConfig, NetworkCrawler, parse_crawl_seeds};
 use dcrdata_db::{ChainStore, CrawlerStore, DcrNetwork};
 use dcrdata_sync::{
     BlockSyncConfig, LiveEvent, LivePeerPoolConfig, Mempool, SyncConfig, SyncEngine, TxBroadcaster,
@@ -94,6 +94,15 @@ enum Command {
         #[arg(long, env = "DCRDATA_NO_TOR")]
         no_tor: bool,
 
+        /// Additional clearnet or Tor v3 `.onion` peer seeds for the network crawler
+        /// (`host[:port]`, repeatable or comma-separated).
+        #[arg(
+            long = "crawl-seed",
+            env = "DCRDATA_CRAWL_SEEDS",
+            value_delimiter = ','
+        )]
+        crawl_seeds: Vec<String>,
+
         /// Optional local `.mmdb` City database path (overrides `ip-api.com`).
         #[arg(long, alias = "geo-city-mmdb", env = "DCRDATA_GEO_CITY_MMDB")]
         geoip_city: Option<PathBuf>,
@@ -179,6 +188,15 @@ enum Command {
         #[arg(long, env = "DCRDATA_NO_TOR")]
         no_tor: bool,
 
+        /// Additional clearnet or Tor v3 `.onion` peer seeds for the network crawler
+        /// (`host[:port]`, repeatable or comma-separated).
+        #[arg(
+            long = "crawl-seed",
+            env = "DCRDATA_CRAWL_SEEDS",
+            value_delimiter = ','
+        )]
+        crawl_seeds: Vec<String>,
+
         /// Optional local `.mmdb` City database path (overrides `ip-api.com`).
         #[arg(long, alias = "geo-city-mmdb", env = "DCRDATA_GEO_CITY_MMDB")]
         geoip_city: Option<PathBuf>,
@@ -215,6 +233,19 @@ async fn main() {
 
     let cli = Cli::parse();
     let cache_bytes = cli.cache_mb.saturating_mul(1024 * 1024);
+
+    let parsed_crawl_seeds = match &cli.command {
+        Command::Serve { crawl_seeds, .. } | Command::Crawl { crawl_seeds, .. } => {
+            match parse_crawl_seeds(crawl_seeds) {
+                Ok(seeds) => seeds,
+                Err(e) => {
+                    error!("invalid --crawl-seed / DCRDATA_CRAWL_SEEDS: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        _ => Vec::new(),
+    };
 
     if matches!(cli.command, Command::Status | Command::Rollback { .. })
         && !cli.data_dir.join("chain.redb").is_file()
@@ -255,6 +286,7 @@ async fn main() {
             crawl_interval_secs,
             socks5,
             no_tor,
+            crawl_seeds: _,
             geoip_city,
             geoip_asn,
             trust_proxy,
@@ -285,6 +317,7 @@ async fn main() {
             crawl_cfg.arti_dir = (!no_tor && socks5.is_none()).then(|| cli.data_dir.join("arti"));
             crawl_cfg.geo_city_mmdb = geoip_city;
             crawl_cfg.geo_asn_mmdb = geoip_asn;
+            crawl_cfg.seed_peers = parsed_crawl_seeds;
             let (crawler, crawler_snap) =
                 match NetworkCrawler::new(crawl_cfg, Arc::clone(&crawler_store)) {
                     Ok(pair) => pair,
@@ -584,6 +617,7 @@ async fn main() {
             max_probes,
             socks5,
             no_tor,
+            crawl_seeds: _,
             geoip_city,
             geoip_asn,
             skip_geo,
@@ -604,6 +638,7 @@ async fn main() {
             cfg.geo_city_mmdb = geoip_city;
             cfg.geo_asn_mmdb = geoip_asn;
             cfg.skip_geo = skip_geo;
+            cfg.seed_peers = parsed_crawl_seeds;
 
             let (crawler, _snap) = match NetworkCrawler::new(cfg, crawler_store) {
                 Ok(pair) => pair,
@@ -734,5 +769,39 @@ mod tests {
                 "soft RLIMIT_NOFILE must not decrease (before={b}, after={a})"
             );
         }
+    }
+
+    #[test]
+    fn cli_parses_repeatable_and_comma_separated_crawl_seeds() {
+        use clap::Parser as _;
+        use dcrdata_crawler::{encode_tor_v3_hostname, parse_crawl_seeds};
+
+        use super::{Cli, Command};
+
+        let pk1: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_add(1));
+        let pk2: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_add(2));
+        let onion1 = encode_tor_v3_hostname(&pk1).unwrap();
+        let onion2 = encode_tor_v3_hostname(&pk2).unwrap();
+
+        let cli = Cli::try_parse_from([
+            "dcrdata",
+            "serve",
+            "--crawl-seed",
+            &format!("{onion1}:9108,{onion2}"),
+            "--crawl-seed",
+            "198.51.100.10:9108",
+        ])
+        .unwrap();
+        let Command::Serve { crawl_seeds, .. } = cli.command else {
+            panic!("expected Serve subcommand");
+        };
+        let parsed = parse_crawl_seeds(&crawl_seeds).unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].host, onion1);
+        assert_eq!(parsed[0].port, Some(9108));
+        assert_eq!(parsed[1].host, onion2);
+        assert_eq!(parsed[1].port, None);
+        assert_eq!(parsed[2].host, "198.51.100.10");
+        assert_eq!(parsed[2].net_type, "ipv4");
     }
 }

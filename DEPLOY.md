@@ -122,4 +122,5 @@ sudo systemctl restart dcrdata
 Pass via `--extra-args` on `deploy.sh` or edit `/etc/default/dcrdata` and restart `dcrdata.service`:
 - `DCRDATA_CACHE_MB=1024` — increase `redb` cache during Initial Block Download (IBD) for faster indexing.
 - Tor v3 `.onion` probing is **enabled by default** via the embedded pure-Rust Arti client (state/cache under `/var/lib/dcrdata/arti`). Pass `--no-tor` (or `DCRDATA_NO_TOR=true`) to disable Tor probing, or `--socks5 127.0.0.1:9050` to use an external Tor daemon instead.
+- `--crawl-seed <host[:port]>` (repeatable or comma-separated, or `DCRDATA_CRAWL_SEEDS=...`) — explicitly seed clearnet or Tor v3 `.onion` peers into the network crawler (useful for bootstrapping Tor `.onion` discovery).
 - `--geoip-city /path/to/City.mmdb --geoip-asn /path/to/ASN.mmdb` — switch from cached `ip-api.com` batch lookups to local offline `.mmdb` databases.
