@@ -11,7 +11,7 @@ use dcroxide_wire::{
     MsgMiningState, MsgPong, MsgVersion, NetAddress, PROTOCOL_VERSION, SEND_HEADERS_VERSION,
     ServiceFlag, read_message, read_message_header, write_message,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::TcpStream;
 
 use crate::error::{Result, SyncError};
@@ -92,9 +92,14 @@ impl PeerConfig {
     }
 }
 
+/// Read buffer size for coalescing TCP/stream frame reads (`64 KiB`).
+const STREAM_READ_BUF_BYTES: usize = 64 * 1024;
+/// Maximum retained `rx_buf` capacity across frames (`512 KiB`, covering 2,000-header batches and typical blocks).
+const MAX_RETAINED_RX_BUF_BYTES: usize = 512 * 1024;
+
 /// Active Decred P2P peer connection speaking framed `dcroxide_wire::Message`s.
 pub struct PeerConnection {
-    stream: BoxedStream,
+    stream: BufReader<BoxedStream>,
     net: CurrencyNet,
     negotiated_pver: u32,
     timeout: Duration,
@@ -151,7 +156,7 @@ impl PeerConnection {
         };
 
         let mut conn = Self {
-            stream,
+            stream: BufReader::with_capacity(STREAM_READ_BUF_BYTES, stream),
             net,
             negotiated_pver: PROTOCOL_VERSION,
             timeout: cfg.timeout,
@@ -263,6 +268,21 @@ impl PeerConnection {
     /// Cancel-safe: partial header or payload bytes already read from `self.stream` remain
     /// buffered in `self.rx_buf` across `tokio::select!` or `tokio::time::timeout` cancellations.
     pub async fn recv_raw(&mut self) -> Result<Message> {
+        let (msg, _) = self.recv_raw_inner(false).await?;
+        Ok(msg)
+    }
+
+    /// Reads and decodes one message like [`Self::recv_raw`], additionally capturing the raw
+    /// wire payload bytes whenever the decoded frame is a `Message::Block` so callers can
+    /// compress and persist the block without re-serializing it.
+    pub async fn recv_raw_with_block_bytes(&mut self) -> Result<(Message, Option<Vec<u8>>)> {
+        self.recv_raw_inner(true).await
+    }
+
+    async fn recv_raw_inner(
+        &mut self,
+        capture_block_bytes: bool,
+    ) -> Result<(Message, Option<Vec<u8>>)> {
         loop {
             while self.rx_pos < self.rx_target {
                 let n = self
@@ -303,9 +323,15 @@ impl PeerConnection {
                 self.negotiated_pver,
                 self.net,
             );
+            let raw_block = match &res {
+                Ok((Message::Block(_), _)) if capture_block_bytes => {
+                    Some(self.rx_buf[MESSAGE_HEADER_SIZE..self.rx_target].to_vec())
+                }
+                _ => None,
+            };
             self.reset_rx_frame();
             let (msg, _) = res?;
-            return Ok(msg);
+            return Ok((msg, raw_block));
         }
     }
 
@@ -313,7 +339,7 @@ impl PeerConnection {
         self.rx_pos = 0;
         self.rx_target = MESSAGE_HEADER_SIZE;
         self.rx_header_parsed = false;
-        if self.rx_buf.capacity() > 64 * 1024 {
+        if self.rx_buf.capacity() > MAX_RETAINED_RX_BUF_BYTES {
             self.rx_buf = vec![0u8; MESSAGE_HEADER_SIZE];
         } else {
             self.rx_buf.resize(MESSAGE_HEADER_SIZE, 0);

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use dcrdata_db::{ChainStore, ChainSummary, DcrNetwork, TxKind, classify_tx};
+use dcrdata_db::{ChainStore, ChainSummary, DcrNetwork, PreparedBlock, TxKind, classify_tx};
 use dcroxide_chainhash::Hash;
 use dcroxide_wire::{InvType, InvVect, Message, MsgBlock, MsgGetData, MsgNotFound};
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
@@ -24,6 +24,8 @@ use crate::peer_pool::connect_peer;
 const MAX_UNEXPECTED_BLOCKS_PER_CHUNK: usize = 2;
 /// Maximum non-block P2P frames tolerated from a peer during a single chunk fetch.
 const MAX_NON_BLOCK_FRAMES_PER_CHUNK: usize = 64;
+/// Maximum blocks committed non-durably during IBD before forcing a paired blob + `redb` fsync.
+const IBD_DURABLE_INTERVAL_BLOCKS: usize = 8_192;
 
 /// Tuning parameters for parallel block downloading and batch indexing.
 #[derive(Debug, Clone)]
@@ -44,9 +46,9 @@ impl Default for BlockSyncConfig {
     fn default() -> Self {
         Self {
             workers: 6,
-            chunk_size: 16,
+            chunk_size: 64,
             ibd_batch_size: 512,
-            max_buffered_blocks: 512,
+            max_buffered_blocks: 1024,
             peer_timeout: Duration::from_secs(20),
         }
     }
@@ -296,10 +298,14 @@ enum IndexerCmd {
         reply: oneshot::Sender<Result<()>>,
     },
     ConnectBatch {
-        blocks: Vec<(u32, MsgBlock)>,
+        blocks: Vec<PreparedBlock>,
         collect_txids: bool,
         collect_events: bool,
+        durable: bool,
         reply: oneshot::Sender<Result<BatchCommitOutcome>>,
+    },
+    FlushDurable {
+        reply: oneshot::Sender<Result<()>>,
     },
 }
 
@@ -378,22 +384,43 @@ impl BlockIndexer {
             .map_err(|_| SyncError::Protocol("block indexer worker dropped prepare reply".into()))?
     }
 
-    async fn connect_batch(
+    fn start_connect_batch(
         &self,
-        blocks: Vec<(u32, MsgBlock)>,
+        blocks: Vec<PreparedBlock>,
         collect_txids: bool,
         collect_events: bool,
-    ) -> Result<BatchCommitOutcome> {
+        durable: bool,
+    ) -> Result<oneshot::Receiver<Result<BatchCommitOutcome>>> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.send(IndexerCmd::ConnectBatch {
             blocks,
             collect_txids,
             collect_events,
+            durable,
             reply: reply_tx,
         })?;
+        Ok(reply_rx)
+    }
+
+    async fn connect_batch(
+        &self,
+        blocks: Vec<PreparedBlock>,
+        collect_txids: bool,
+        collect_events: bool,
+        durable: bool,
+    ) -> Result<BatchCommitOutcome> {
+        let reply_rx = self.start_connect_batch(blocks, collect_txids, collect_events, durable)?;
         reply_rx
             .await
             .map_err(|_| SyncError::Protocol("block indexer worker dropped batch reply".into()))?
+    }
+
+    async fn flush_durable(&self) -> Result<()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send(IndexerCmd::FlushDurable { reply: reply_tx })?;
+        reply_rx
+            .await
+            .map_err(|_| SyncError::Protocol("block indexer worker dropped flush reply".into()))?
     }
 }
 
@@ -411,27 +438,29 @@ fn run_indexer_thread(store: &ChainStore, rx: std::sync::mpsc::Receiver<IndexerC
                 blocks,
                 collect_txids,
                 collect_events,
+                durable,
                 reply,
             } => {
-                let res = {
-                    let refs: Vec<(u32, &MsgBlock)> = blocks.iter().map(|(h, b)| (*h, b)).collect();
-                    store
-                        .connect_blocks_batch_with_txids(&refs, collect_txids)
-                        .map_err(SyncError::from)
-                }
-                .map(|(summary, confirmed_txids)| {
-                    let live_events = if collect_events {
-                        build_live_events(&blocks)
-                    } else {
-                        Vec::new()
-                    };
-                    BatchCommitOutcome {
-                        summary,
-                        confirmed_txids,
-                        live_events,
-                    }
-                });
+                let res = store
+                    .connect_prepared_blocks_batch(&blocks, collect_txids, durable)
+                    .map_err(SyncError::from)
+                    .map(|(summary, confirmed_txids)| {
+                        let live_events = if collect_events {
+                            build_live_events(&blocks)
+                        } else {
+                            Vec::new()
+                        };
+                        BatchCommitOutcome {
+                            summary,
+                            confirmed_txids,
+                            live_events,
+                        }
+                    });
                 drop(blocks);
+                let _ = reply.send(res);
+            }
+            IndexerCmd::FlushDurable { reply } => {
+                let res = store.flush_durable_with_blobs().map_err(SyncError::from);
                 let _ = reply.send(res);
             }
         }
@@ -610,14 +639,17 @@ pub(crate) async fn sync_blocks_to_height_with_hooks(
 
     let queue: ChunkQueue = Arc::new(Mutex::new(chunk_queue));
     let buffered_count = Arc::new(AtomicUsize::new(0));
-    let batch_window = u32::try_from(cfg.ibd_batch_size.max(1)).unwrap_or(512);
-    let commit_horizon = Arc::new(AtomicU32::new(start_height.saturating_add(batch_window)));
-    let chan_cap = cfg
+    let ibd_batch_size = cfg.ibd_batch_size.max(1);
+    let effective_max_buffered = cfg
         .max_buffered_blocks
-        .saturating_add(cfg.ibd_batch_size)
+        .max(ibd_batch_size.saturating_mul(2));
+    let batch_window = u32::try_from(ibd_batch_size).unwrap_or(512);
+    let commit_horizon = Arc::new(AtomicU32::new(start_height.saturating_add(batch_window)));
+    let chan_cap = effective_max_buffered
+        .saturating_add(ibd_batch_size)
         .saturating_add(worker_count.saturating_mul(cfg.chunk_size))
         .max(128);
-    let (tx, mut rx) = mpsc::channel::<(u32, MsgBlock)>(chan_cap);
+    let (tx, mut rx) = mpsc::channel::<PreparedBlock>(chan_cap);
 
     let network = store.network();
     let mut handles = Vec::with_capacity(worker_count);
@@ -630,7 +662,7 @@ pub(crate) async fn sync_blocks_to_height_with_hooks(
         let commit_horizon = Arc::clone(&commit_horizon);
         let shutdown = shutdown.clone();
         let peer_timeout = cfg.peer_timeout;
-        let max_buffered = cfg.max_buffered_blocks;
+        let max_buffered = effective_max_buffered;
 
         handles.push(tokio::spawn(async move {
             download_worker(
@@ -651,141 +683,239 @@ pub(crate) async fn sync_blocks_to_height_with_hooks(
     drop(tx);
 
     let mut next_height = start_height;
-    let mut pending: BTreeMap<u32, MsgBlock> = BTreeMap::new();
+    let mut pending: BTreeMap<u32, PreparedBlock> = BTreeMap::new();
     let mut indexed_count = 0u32;
+    let mut blocks_since_durable = 0usize;
+    let mut rx_closed = false;
+    let mut in_flight: Option<(usize, bool, oneshot::Receiver<Result<BatchCommitOutcome>>)> = None;
     let started = Instant::now();
     let mut stop_rx = shutdown.clone();
+    let collect_txids = mempool.is_some() || broadcaster.is_some();
+    let collect_events = events_tx.is_some();
 
-    loop {
-        if *stop_rx.borrow_and_update() {
-            break;
+    let apply_outcome = |outcome: BatchCommitOutcome,
+                         batch_len: usize,
+                         was_durable: bool,
+                         blocks_since_durable: &mut usize,
+                         indexed_count: &mut u32| {
+        let new_summary = outcome.summary;
+        if let Some(mp) = &mempool {
+            mp.evict_confirmed(&outcome.confirmed_txids);
         }
-        let next_item = tokio::select! {
-            biased;
-            () = crate::wait_for_shutdown(&mut stop_rx) => break,
-            item = rx.recv() => item,
-        };
-        let Some((height, block)) = next_item else {
-            break;
-        };
-        if height < next_height || pending.insert(height, block).is_some() {
-            buffered_count.fetch_sub(1, Ordering::Relaxed);
+        if let Some(bc) = &broadcaster {
+            bc.evict_confirmed(&outcome.confirmed_txids);
         }
+        if let Some(ev_tx) = &events_tx {
+            for ev in outcome.live_events {
+                let _ = ev_tx.send(ev);
+            }
+        }
+        buffered_count.fetch_sub(batch_len, Ordering::Relaxed);
+        if was_durable {
+            *blocks_since_durable = 0;
+        } else {
+            *blocks_since_durable = blocks_since_durable.saturating_add(batch_len);
+        }
+        *indexed_count = indexed_count.saturating_add(batch_len as u32);
 
-        let mut contiguous_end = next_height;
-        for (&h, _) in pending.range(next_height..) {
-            if h != contiguous_end {
+        let elapsed = started.elapsed().as_secs_f64().max(0.001);
+        let bps = f64::from(*indexed_count) / elapsed;
+        info!(
+            "indexed block {}/{} ({:.1} blk/s, total_txs={})",
+            new_summary.indexed_height.unwrap_or(0),
+            target_height,
+            bps,
+            new_summary.total_txs
+        );
+
+        let mut snap = (**status.load()).clone();
+        snap.indexed_height = new_summary.indexed_height.unwrap_or(0);
+        snap.header_height = new_summary.header_height.unwrap_or(0);
+        snap.syncing = snap.indexed_height < snap.header_height;
+        snap.current_sbits = new_summary.current_sbits;
+        snap.current_pool_size = new_summary.current_pool_size;
+        status.store(Arc::new(snap));
+    };
+
+    let sync_res: Result<()> = async {
+        loop {
+            if *stop_rx.borrow_and_update() {
                 break;
             }
-            contiguous_end += 1;
-            if (contiguous_end - next_height) as usize >= cfg.ibd_batch_size {
+
+            // Dispatch the next contiguous batch immediately whenever the indexer is idle.
+            if in_flight.is_none() {
+                let mut contiguous_end = next_height;
+                for (&h, _) in pending.range(next_height..) {
+                    if h != contiguous_end {
+                        break;
+                    }
+                    contiguous_end += 1;
+                    if (contiguous_end - next_height) as usize >= ibd_batch_size {
+                        break;
+                    }
+                }
+                let ready_len = (contiguous_end - next_height) as usize;
+                let should_commit = ready_len > 0
+                    && (ready_len >= ibd_batch_size
+                        || contiguous_end > target_height
+                        || total_needed <= 16);
+
+                if should_commit {
+                    let mut ready = Vec::with_capacity(ready_len);
+                    while next_height < contiguous_end {
+                        if let Some(blk) = pending.remove(&next_height) {
+                            ready.push(blk);
+                        }
+                        next_height += 1;
+                    }
+                    let batch_len = ready.len();
+                    let is_final = next_height > target_height || total_needed <= 32;
+                    let durable = is_final
+                        || blocks_since_durable.saturating_add(batch_len)
+                            >= IBD_DURABLE_INTERVAL_BLOCKS;
+                    // Advance `commit_horizon` immediately so workers fetch the next batch
+                    // in parallel while `dcrdata-indexer` commits this one.
+                    commit_horizon
+                        .store(next_height.saturating_add(batch_window), Ordering::Release);
+                    let rx_commit = indexer.start_connect_batch(
+                        ready,
+                        collect_txids,
+                        collect_events,
+                        durable,
+                    )?;
+                    in_flight = Some((batch_len, durable, rx_commit));
+                }
+            }
+
+            if next_height > target_height && in_flight.is_none() {
                 break;
             }
-        }
-        let ready_len = (contiguous_end - next_height) as usize;
-        let should_commit = ready_len > 0
-            && (ready_len >= cfg.ibd_batch_size
-                || contiguous_end > target_height
-                || target_height.saturating_sub(contiguous_end) < 16);
+            if rx_closed && in_flight.is_none() {
+                break;
+            }
 
-        if should_commit {
-            let mut ready = Vec::with_capacity(ready_len);
-            while next_height < contiguous_end {
-                if let Some(blk) = pending.remove(&next_height) {
-                    ready.push((next_height, blk));
+            if let Some((batch_len, was_durable, mut rx_commit)) = in_flight.take() {
+                tokio::select! {
+                    biased;
+                    () = crate::wait_for_shutdown(&mut stop_rx) => {
+                        // Await the already-dispatched commit cleanly before exiting.
+                        let outcome = rx_commit
+                            .await
+                            .map_err(|_| SyncError::Protocol("block indexer worker dropped batch reply".into()))??;
+                        apply_outcome(
+                            outcome,
+                            batch_len,
+                            was_durable,
+                            &mut blocks_since_durable,
+                            &mut indexed_count,
+                        );
+                        break;
+                    }
+                    res = &mut rx_commit => {
+                        let outcome = res
+                            .map_err(|_| SyncError::Protocol("block indexer worker dropped batch reply".into()))??;
+                        apply_outcome(
+                            outcome,
+                            batch_len,
+                            was_durable,
+                            &mut blocks_since_durable,
+                            &mut indexed_count,
+                        );
+                    }
+                    item = rx.recv(), if !rx_closed => {
+                        in_flight = Some((batch_len, was_durable, rx_commit));
+                        match item {
+                            Some(pb) => {
+                                let height = pb.height;
+                                if height < next_height || pending.insert(height, pb).is_some() {
+                                    buffered_count.fetch_sub(1, Ordering::Relaxed);
+                                }
+                                while let Ok(pb2) = rx.try_recv() {
+                                    let h2 = pb2.height;
+                                    if h2 < next_height || pending.insert(h2, pb2).is_some() {
+                                        buffered_count.fetch_sub(1, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                            None => {
+                                rx_closed = true;
+                            }
+                        }
+                    }
                 }
-                next_height += 1;
-            }
-            let batch_len = ready.len();
-            let outcome = indexer
-                .connect_batch(
-                    ready,
-                    mempool.is_some() || broadcaster.is_some(),
-                    events_tx.is_some(),
-                )
-                .await?;
-            let new_summary = outcome.summary;
-            if let Some(mp) = &mempool {
-                mp.evict_confirmed(&outcome.confirmed_txids);
-            }
-            if let Some(bc) = &broadcaster {
-                bc.evict_confirmed(&outcome.confirmed_txids);
-            }
-            if let Some(ev_tx) = &events_tx {
-                for ev in outcome.live_events {
-                    let _ = ev_tx.send(ev);
+            } else {
+                let next_item = tokio::select! {
+                    biased;
+                    () = crate::wait_for_shutdown(&mut stop_rx) => break,
+                    item = rx.recv() => item,
+                };
+                match next_item {
+                    Some(pb) => {
+                        let height = pb.height;
+                        if height < next_height || pending.insert(height, pb).is_some() {
+                            buffered_count.fetch_sub(1, Ordering::Relaxed);
+                        }
+                        while let Ok(pb2) = rx.try_recv() {
+                            let h2 = pb2.height;
+                            if h2 < next_height || pending.insert(h2, pb2).is_some() {
+                                buffered_count.fetch_sub(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    None => {
+                        rx_closed = true;
+                    }
                 }
             }
-            buffered_count.fetch_sub(batch_len, Ordering::Relaxed);
-            commit_horizon.store(next_height.saturating_add(batch_window), Ordering::Release);
-            indexed_count = indexed_count.saturating_add(batch_len as u32);
-
-            let elapsed = started.elapsed().as_secs_f64().max(0.001);
-            let bps = f64::from(indexed_count) / elapsed;
-            info!(
-                "indexed block {}/{} ({:.1} blk/s, total_txs={})",
-                new_summary.indexed_height.unwrap_or(0),
-                target_height,
-                bps,
-                new_summary.total_txs
-            );
-
-            let mut snap = (**status.load()).clone();
-            snap.indexed_height = new_summary.indexed_height.unwrap_or(0);
-            snap.header_height = new_summary.header_height.unwrap_or(0);
-            snap.syncing = snap.indexed_height < snap.header_height;
-            snap.current_sbits = new_summary.current_sbits;
-            snap.current_pool_size = new_summary.current_pool_size;
-            status.store(Arc::new(snap));
         }
+        Ok(())
+    }
+    .await;
 
-        if next_height > target_height {
-            break;
-        }
+    if let Some((batch_len, was_durable, rx_commit)) = in_flight.take()
+        && let Ok(Ok(outcome)) = rx_commit.await
+    {
+        apply_outcome(
+            outcome,
+            batch_len,
+            was_durable,
+            &mut blocks_since_durable,
+            &mut indexed_count,
+        );
     }
 
-    if !*shutdown.borrow() {
-        let mut tail: Vec<(u32, MsgBlock)> = Vec::new();
+    if sync_res.is_ok() && !*shutdown.borrow() {
+        let mut tail: Vec<PreparedBlock> = Vec::new();
         while let Some(blk) = pending.remove(&next_height) {
-            tail.push((next_height, blk));
+            tail.push(blk);
             next_height += 1;
         }
         if !tail.is_empty() {
-            let tail_len = tail.len() as u32;
+            let tail_len = tail.len();
             let outcome = indexer
-                .connect_batch(
-                    tail,
-                    mempool.is_some() || broadcaster.is_some(),
-                    events_tx.is_some(),
-                )
+                .connect_batch(tail, collect_txids, collect_events, true)
                 .await?;
-            let new_summary = outcome.summary;
-            if let Some(mp) = &mempool {
-                mp.evict_confirmed(&outcome.confirmed_txids);
-            }
-            if let Some(bc) = &broadcaster {
-                bc.evict_confirmed(&outcome.confirmed_txids);
-            }
-            if let Some(ev_tx) = &events_tx {
-                for ev in outcome.live_events {
-                    let _ = ev_tx.send(ev);
-                }
-            }
-            indexed_count = indexed_count.saturating_add(tail_len);
-            let mut snap = (**status.load()).clone();
-            snap.indexed_height = new_summary.indexed_height.unwrap_or(0);
-            snap.header_height = new_summary.header_height.unwrap_or(0);
-            snap.syncing = snap.indexed_height < snap.header_height;
-            snap.current_sbits = new_summary.current_sbits;
-            snap.current_pool_size = new_summary.current_pool_size;
-            status.store(Arc::new(snap));
+            apply_outcome(
+                outcome,
+                tail_len,
+                true,
+                &mut blocks_since_durable,
+                &mut indexed_count,
+            );
         }
+    }
+
+    if blocks_since_durable > 0 {
+        indexer.flush_durable().await?;
     }
 
     drop(rx);
     for h in handles {
         let _ = h.await;
     }
+
+    sync_res?;
 
     if !*shutdown.borrow() && next_height <= target_height {
         return Err(SyncError::Protocol(format!(
@@ -797,27 +927,27 @@ pub(crate) async fn sync_blocks_to_height_with_hooks(
     Ok(indexed_count)
 }
 
-fn build_live_events(committed: &[(u32, MsgBlock)]) -> Vec<LiveEvent> {
+fn build_live_events(committed: &[PreparedBlock]) -> Vec<LiveEvent> {
     if committed.len() <= 4 {
         committed
             .iter()
-            .map(|(h, b)| LiveEvent::NewBlock {
-                height: *h,
-                hash: b.block_hash().to_string(),
-                tx_count: (b.transactions.len() + b.stransactions.len()) as u32,
-                voters: b.header.voters,
-                tickets: b.header.fresh_stake,
-                time: b.header.timestamp,
+            .map(|pb| LiveEvent::NewBlock {
+                height: pb.height,
+                hash: Hash(pb.block_hash).to_string(),
+                tx_count: (pb.block.transactions.len() + pb.block.stransactions.len()) as u32,
+                voters: pb.block.header.voters,
+                tickets: pb.block.header.fresh_stake,
+                time: pb.block.header.timestamp,
             })
             .collect()
-    } else if let Some((h, b)) = committed.last() {
+    } else if let Some(pb) = committed.last() {
         vec![LiveEvent::NewBlock {
-            height: *h,
-            hash: b.block_hash().to_string(),
-            tx_count: (b.transactions.len() + b.stransactions.len()) as u32,
-            voters: b.header.voters,
-            tickets: b.header.fresh_stake,
-            time: b.header.timestamp,
+            height: pb.height,
+            hash: Hash(pb.block_hash).to_string(),
+            tx_count: (pb.block.transactions.len() + pb.block.stransactions.len()) as u32,
+            voters: pb.block.header.voters,
+            tickets: pb.block.header.fresh_stake,
+            time: pb.block.header.timestamp,
         }]
     } else {
         Vec::new()
@@ -843,7 +973,7 @@ async fn download_worker(
     network: DcrNetwork,
     candidates: Vec<SocketAddr>,
     queue: ChunkQueue,
-    tx: mpsc::Sender<(u32, MsgBlock)>,
+    tx: mpsc::Sender<PreparedBlock>,
     buffered_count: Arc<AtomicUsize>,
     commit_horizon: Arc<AtomicU32>,
     max_buffered: usize,
@@ -945,9 +1075,9 @@ async fn download_worker(
         match fetch_chunk(conn, &chunk, network, peer_timeout, &shutdown).await {
             Ok(downloaded) => {
                 consecutive_failures = 0;
-                for (h, blk) in downloaded {
+                for pb in downloaded {
                     buffered_count.fetch_add(1, Ordering::Relaxed);
-                    if tx.send((h, blk)).await.is_err() {
+                    if tx.send(pb).await.is_err() {
                         buffered_count.fetch_sub(1, Ordering::Relaxed);
                         return;
                     }
@@ -981,7 +1111,7 @@ async fn fetch_chunk(
     network: DcrNetwork,
     peer_timeout: Duration,
     shutdown: &watch::Receiver<bool>,
-) -> Result<Vec<(u32, MsgBlock)>> {
+) -> Result<Vec<PreparedBlock>> {
     let inv_list: Vec<InvVect> = chunk
         .iter()
         .map(|(_, hash)| InvVect {
@@ -993,7 +1123,8 @@ async fn fetch_chunk(
         .await?;
 
     let mut expected: HashMap<Hash, u32> = chunk.iter().map(|&(h, hash)| (hash, h)).collect();
-    let mut out = Vec::with_capacity(chunk.len());
+    let mut verify_tasks: Vec<tokio::task::JoinHandle<Result<PreparedBlock>>> =
+        Vec::with_capacity(chunk.len());
     let deadline = Instant::now() + peer_timeout.saturating_mul(chunk.len().min(8) as u32);
     let mut non_matching = 0usize;
     let mut unexpected_blocks = 0usize;
@@ -1008,10 +1139,10 @@ async fn fetch_chunk(
                 "chunk download deadline exceeded".into(),
             ));
         };
-        let msg = tokio::select! {
+        let (msg, raw_block) = tokio::select! {
             biased;
             () = crate::wait_for_shutdown(&mut stop_rx) => return Err(SyncError::Shutdown),
-            res = tokio::time::timeout(remaining.min(peer_timeout), conn.recv_raw()) => {
+            res = tokio::time::timeout(remaining.min(peer_timeout), conn.recv_raw_with_block_bytes()) => {
                 res.map_err(|_| SyncError::Protocol("timed out waiting for block".into()))??
             }
         };
@@ -1020,8 +1151,20 @@ async fn fetch_chunk(
             Message::Block(blk) => {
                 let hash = blk.block_hash();
                 if let Some(height) = expected.remove(&hash) {
-                    verify_block_integrity(&blk, height, hash, network)?;
-                    out.push((height, blk));
+                    // Run block integrity verification, 8-way txid batch hashing, and LZ4
+                    // compression off the async I/O executor in parallel across CPU cores.
+                    verify_tasks.push(tokio::task::spawn_blocking(move || {
+                        verify_block_integrity(&blk, height, hash, network)?;
+                        let canonical_raw = raw_block.filter(|r| {
+                            if height > 0 {
+                                r.len() == blk.header.size as usize
+                            } else {
+                                r.len() == blk.serialize_size()
+                            }
+                        });
+                        PreparedBlock::new(height, blk, *hash.as_bytes(), canonical_raw.as_deref())
+                            .map_err(SyncError::from)
+                    }));
                 } else {
                     unexpected_blocks += 1;
                     if unexpected_blocks > MAX_UNEXPECTED_BLOCKS_PER_CHUNK {
@@ -1060,6 +1203,14 @@ async fn fetch_chunk(
                 }
             }
         }
+    }
+
+    let mut out = Vec::with_capacity(verify_tasks.len());
+    for handle in verify_tasks {
+        let pb = handle
+            .await
+            .map_err(|e| SyncError::Protocol(format!("block verify worker panicked: {e}")))??;
+        out.push(pb);
     }
 
     Ok(out)

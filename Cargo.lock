@@ -1236,7 +1236,7 @@ dependencies = [
 [[package]]
 name = "dcroxide-base58"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=58cc807ace900b5ef2bc3b724ba009329b9ec677#58cc807ace900b5ef2bc3b724ba009329b9ec677"
+source = "git+https://github.com/jzbz/dcroxide?rev=d079eda80c419c9b42d5c06f50ed1ff84c15e537#d079eda80c419c9b42d5c06f50ed1ff84c15e537"
 dependencies = [
  "dcroxide-crypto",
 ]
@@ -1244,7 +1244,7 @@ dependencies = [
 [[package]]
 name = "dcroxide-chaincfg"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=58cc807ace900b5ef2bc3b724ba009329b9ec677#58cc807ace900b5ef2bc3b724ba009329b9ec677"
+source = "git+https://github.com/jzbz/dcroxide?rev=d079eda80c419c9b42d5c06f50ed1ff84c15e537#d079eda80c419c9b42d5c06f50ed1ff84c15e537"
 dependencies = [
  "dcroxide-chainhash",
  "dcroxide-crypto",
@@ -1256,7 +1256,7 @@ dependencies = [
 [[package]]
 name = "dcroxide-chainhash"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=58cc807ace900b5ef2bc3b724ba009329b9ec677#58cc807ace900b5ef2bc3b724ba009329b9ec677"
+source = "git+https://github.com/jzbz/dcroxide?rev=d079eda80c419c9b42d5c06f50ed1ff84c15e537#d079eda80c419c9b42d5c06f50ed1ff84c15e537"
 dependencies = [
  "dcroxide-crypto",
 ]
@@ -1264,7 +1264,7 @@ dependencies = [
 [[package]]
 name = "dcroxide-crypto"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=58cc807ace900b5ef2bc3b724ba009329b9ec677#58cc807ace900b5ef2bc3b724ba009329b9ec677"
+source = "git+https://github.com/jzbz/dcroxide?rev=d079eda80c419c9b42d5c06f50ed1ff84c15e537#d079eda80c419c9b42d5c06f50ed1ff84c15e537"
 dependencies = [
  "ripemd",
 ]
@@ -1272,7 +1272,7 @@ dependencies = [
 [[package]]
 name = "dcroxide-dcrec"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=58cc807ace900b5ef2bc3b724ba009329b9ec677#58cc807ace900b5ef2bc3b724ba009329b9ec677"
+source = "git+https://github.com/jzbz/dcroxide?rev=d079eda80c419c9b42d5c06f50ed1ff84c15e537#d079eda80c419c9b42d5c06f50ed1ff84c15e537"
 dependencies = [
  "curve25519-dalek",
  "dcroxide-crypto",
@@ -1287,12 +1287,12 @@ dependencies = [
 [[package]]
 name = "dcroxide-secp256k1-vartime"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=58cc807ace900b5ef2bc3b724ba009329b9ec677#58cc807ace900b5ef2bc3b724ba009329b9ec677"
+source = "git+https://github.com/jzbz/dcroxide?rev=d079eda80c419c9b42d5c06f50ed1ff84c15e537#d079eda80c419c9b42d5c06f50ed1ff84c15e537"
 
 [[package]]
 name = "dcroxide-stake"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=58cc807ace900b5ef2bc3b724ba009329b9ec677#58cc807ace900b5ef2bc3b724ba009329b9ec677"
+source = "git+https://github.com/jzbz/dcroxide?rev=d079eda80c419c9b42d5c06f50ed1ff84c15e537#d079eda80c419c9b42d5c06f50ed1ff84c15e537"
 dependencies = [
  "dcroxide-chainhash",
  "dcroxide-txscript",
@@ -1303,7 +1303,7 @@ dependencies = [
 [[package]]
 name = "dcroxide-standalone"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=58cc807ace900b5ef2bc3b724ba009329b9ec677#58cc807ace900b5ef2bc3b724ba009329b9ec677"
+source = "git+https://github.com/jzbz/dcroxide?rev=d079eda80c419c9b42d5c06f50ed1ff84c15e537#d079eda80c419c9b42d5c06f50ed1ff84c15e537"
 dependencies = [
  "dcroxide-chainhash",
  "dcroxide-wire",
@@ -1313,7 +1313,7 @@ dependencies = [
 [[package]]
 name = "dcroxide-txscript"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=58cc807ace900b5ef2bc3b724ba009329b9ec677#58cc807ace900b5ef2bc3b724ba009329b9ec677"
+source = "git+https://github.com/jzbz/dcroxide?rev=d079eda80c419c9b42d5c06f50ed1ff84c15e537#d079eda80c419c9b42d5c06f50ed1ff84c15e537"
 dependencies = [
  "dcroxide-base58",
  "dcroxide-chaincfg",
@@ -1328,12 +1328,12 @@ dependencies = [
 [[package]]
 name = "dcroxide-uint256"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=58cc807ace900b5ef2bc3b724ba009329b9ec677#58cc807ace900b5ef2bc3b724ba009329b9ec677"
+source = "git+https://github.com/jzbz/dcroxide?rev=d079eda80c419c9b42d5c06f50ed1ff84c15e537#d079eda80c419c9b42d5c06f50ed1ff84c15e537"
 
 [[package]]
 name = "dcroxide-wire"
 version = "0.1.0"
-source = "git+https://github.com/jzbz/dcroxide?rev=58cc807ace900b5ef2bc3b724ba009329b9ec677#58cc807ace900b5ef2bc3b724ba009329b9ec677"
+source = "git+https://github.com/jzbz/dcroxide?rev=d079eda80c419c9b42d5c06f50ed1ff84c15e537#d079eda80c419c9b42d5c06f50ed1ff84c15e537"
 dependencies = [
  "blake3",
  "dcroxide-chainhash",

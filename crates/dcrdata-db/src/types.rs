@@ -6,7 +6,7 @@ use dcroxide_txscript::stdaddr::{
     new_address_pub_key_hash_ed25519_v0, new_address_pub_key_hash_schnorr_secp256k1_v0,
     new_address_script_hash_v0_from_hash,
 };
-use dcroxide_txscript::stdscript::{ScriptType, extract_addrs};
+use dcroxide_txscript::stdscript::{ExtractedAddrHash, ScriptType, for_each_extracted_addr_hash};
 use dcroxide_txscript::{
     OP_1, OP_2, OP_CHECKSIG, OP_CHECKSIGALT, OP_DATA_20, OP_DUP, OP_EQUAL, OP_EQUALVERIFY,
     OP_HASH160, OP_SSGEN, OP_SSRTX, OP_SSTX, OP_SSTXCHANGE, OP_TGEN,
@@ -465,19 +465,44 @@ impl AddrKey {
     }
 
     /// Classifies an output script and extracts its [`AddrKey`] if it maps to a single address.
+    ///
+    /// Uses zero-allocation `for_each_extracted_addr_hash` to avoid constructing `Vec<Address>`
+    /// on every output during initial block download.
     pub fn from_script(
         script_version: u16,
         pk_script: &[u8],
-        network: DcrNetwork,
+        _network: DcrNetwork,
     ) -> (ScriptKind, Option<Self>) {
-        let (st, addrs) = extract_addrs(script_version, pk_script, network.params());
-        let kind = ScriptKind::from_script_type(st);
-        let addr_key = if addrs.len() == 1 {
-            Some(Self::from_address(&addrs[0]))
-        } else {
-            None
-        };
-        (kind, addr_key)
+        let mut count = 0usize;
+        let mut single: Option<Self> = None;
+        let st = for_each_extracted_addr_hash(script_version, pk_script, |h| {
+            count += 1;
+            if count == 1 {
+                let mut raw = [0u8; 21];
+                match h {
+                    ExtractedAddrHash::PubKeyHashEcdsaSecp256k1(hash) => {
+                        raw[0] = Self::KIND_P2PKH_ECDSA;
+                        raw[1..].copy_from_slice(&hash);
+                    }
+                    ExtractedAddrHash::PubKeyHashEd25519(hash) => {
+                        raw[0] = Self::KIND_P2PKH_ED25519;
+                        raw[1..].copy_from_slice(&hash);
+                    }
+                    ExtractedAddrHash::PubKeyHashSchnorrSecp256k1(hash) => {
+                        raw[0] = Self::KIND_P2PKH_SCHNORR;
+                        raw[1..].copy_from_slice(&hash);
+                    }
+                    ExtractedAddrHash::ScriptHash(hash) => {
+                        raw[0] = Self::KIND_P2SH;
+                        raw[1..].copy_from_slice(&hash);
+                    }
+                }
+                single = Some(Self(raw));
+            } else {
+                single = None;
+            }
+        });
+        (ScriptKind::from_script_type(st), single)
     }
 
     /// Converts this compact key back into a formatted Decred [`Address`] for `network`.
@@ -905,4 +930,98 @@ pub struct GeoRecord {
     pub asn: String,
     /// Unix timestamp (seconds) when this record was fetched.
     pub fetched_at: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use dcroxide_txscript::stdscript::extract_addrs;
+    use dcroxide_txscript::{
+        OP_1, OP_2, OP_CHECKMULTISIG, OP_CHECKSIG, OP_DATA_20, OP_DUP, OP_EQUAL, OP_EQUALVERIFY,
+        OP_HASH160, OP_RETURN, OP_SSGEN, OP_SSRTX, OP_SSTX, OP_SSTXCHANGE, OP_TADD, OP_TGEN,
+    };
+
+    use super::*;
+
+    fn reference_from_script(
+        script_version: u16,
+        pk_script: &[u8],
+        network: DcrNetwork,
+    ) -> (ScriptKind, Option<AddrKey>) {
+        let (st, addrs) = extract_addrs(script_version, pk_script, network.params());
+        let kind = ScriptKind::from_script_type(st);
+        let ak = if addrs.len() == 1 {
+            Some(AddrKey::from_address(&addrs[0]))
+        } else {
+            None
+        };
+        (kind, ak)
+    }
+
+    #[test]
+    fn addr_key_from_script_matches_extract_addrs_across_script_types() {
+        let h20 = [0x42u8; 20];
+        let mut p2pkh = vec![OP_DUP, OP_HASH160, OP_DATA_20];
+        p2pkh.extend_from_slice(&h20);
+        p2pkh.extend_from_slice(&[OP_EQUALVERIFY, OP_CHECKSIG]);
+
+        let mut p2sh = vec![OP_HASH160, OP_DATA_20];
+        p2sh.extend_from_slice(&h20);
+        p2sh.push(OP_EQUAL);
+
+        let mut sstx = vec![OP_SSTX];
+        sstx.extend_from_slice(&p2pkh);
+        let mut ssgen = vec![OP_SSGEN];
+        ssgen.extend_from_slice(&p2pkh);
+        let mut ssrtx = vec![OP_SSRTX];
+        ssrtx.extend_from_slice(&p2sh);
+        let mut sstxchange = vec![OP_SSTXCHANGE];
+        sstxchange.extend_from_slice(&p2pkh);
+        let mut tgen = vec![OP_TGEN];
+        tgen.extend_from_slice(&p2pkh);
+
+        let pk_bytes = [
+            0x02, 0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce,
+            0x87, 0x0b, 0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81,
+            0x5b, 0x16, 0xf8, 0x17, 0x98,
+        ];
+        let mut p2pk = vec![33u8];
+        p2pk.extend_from_slice(&pk_bytes);
+        p2pk.push(OP_CHECKSIG);
+
+        let mut ms_1of1 = vec![OP_1, 33u8];
+        ms_1of1.extend_from_slice(&pk_bytes);
+        ms_1of1.extend_from_slice(&[OP_1, OP_CHECKMULTISIG]);
+
+        let mut ms_1of2 = vec![OP_1, 33u8];
+        ms_1of2.extend_from_slice(&pk_bytes);
+        ms_1of2.push(33u8);
+        ms_1of2.extend_from_slice(&pk_bytes);
+        ms_1of2.extend_from_slice(&[OP_2, OP_CHECKMULTISIG]);
+
+        let cases: Vec<(u16, Vec<u8>)> = vec![
+            (0, p2pkh.clone()),
+            (0, p2sh),
+            (0, sstx),
+            (0, ssgen),
+            (0, ssrtx),
+            (0, sstxchange),
+            (0, tgen),
+            (0, vec![OP_TADD]),
+            (0, vec![OP_RETURN, 4, 1, 2, 3, 4]),
+            (0, p2pk),
+            (0, ms_1of1),
+            (0, ms_1of2),
+            (0, vec![0x00, 0xff]),
+            (1, p2pkh),
+        ];
+
+        for (ver, script) in cases {
+            assert_eq!(
+                AddrKey::from_script(ver, &script, DcrNetwork::Mainnet),
+                reference_from_script(ver, &script, DcrNetwork::Mainnet),
+                "mismatch for script_version={ver}, len={}",
+                script.len()
+            );
+        }
+    }
 }

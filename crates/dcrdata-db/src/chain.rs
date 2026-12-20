@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex};
 
 use dcroxide_chainhash::Hash;
 use dcroxide_wire::{BlockHeader, MsgBlock, MsgTx};
-use redb::{Database, ReadableDatabase, ReadableTable, Table, TableDefinition};
+use redb::{Database, Durability, ReadableDatabase, ReadableTable, Table, TableDefinition};
 
-use crate::blobs::BlockBlobStore;
+use crate::blobs::{BlockBlobStore, PreparedBlob};
 use crate::error::{DbError, Result};
 use crate::network::DcrNetwork;
 use crate::types::{
@@ -286,8 +286,68 @@ fn encode<T: serde::Serialize>(val: &T) -> Result<Vec<u8>> {
     Ok(postcard::to_allocvec(val)?)
 }
 
+fn encode_into<'a, T: serde::Serialize>(val: &T, buf: &'a mut Vec<u8>) -> Result<&'a [u8]> {
+    let mut scratch = std::mem::take(buf);
+    scratch.clear();
+    let filled = postcard::to_extend(val, scratch)?;
+    *buf = filled;
+    Ok(buf.as_slice())
+}
+
 fn decode<'a, T: serde::Deserialize<'a>>(bytes: &'a [u8]) -> Result<T> {
     Ok(postcard::from_bytes(bytes)?)
+}
+
+/// Pre-verified, pre-hashed, and pre-compressed block prepared on parallel worker
+/// threads so the single-threaded [`ChainStore`] indexer avoids redundant serialization,
+/// LZ4 compression, and transaction hashing.
+#[derive(Debug, Clone)]
+pub struct PreparedBlock {
+    /// Block height on the canonical header chain.
+    pub height: u32,
+    /// Decoded wire block.
+    pub block: MsgBlock,
+    /// Precomputed block hash (internal little-endian bytes).
+    pub block_hash: [u8; 32],
+    /// Precomputed regular-tree transaction IDs (`MsgTx::tx_hash`).
+    pub reg_txids: Vec<[u8; 32]>,
+    /// Precomputed stake-tree transaction IDs (`MsgTx::tx_hash`).
+    pub stake_txids: Vec<[u8; 32]>,
+    /// Pre-compressed block blob ready for [`BlockBlobStore::append_prepared_batch`].
+    pub blob: PreparedBlob,
+}
+
+impl PreparedBlock {
+    /// Builds a [`PreparedBlock`] from a decoded [`MsgBlock`] and optional raw wire payload bytes
+    /// (avoiding `block.serialize()` when canonical raw bytes were captured on receive), hashing
+    /// both transaction trees via 8-way multi-buffer BLAKE-256 (`MsgTx::tx_hashes_batch`).
+    pub fn new(
+        height: u32,
+        block: MsgBlock,
+        block_hash: [u8; 32],
+        raw_bytes: Option<&[u8]>,
+    ) -> Result<Self> {
+        let reg_txids: Vec<[u8; 32]> = MsgTx::tx_hashes_batch(&block.transactions)
+            .into_iter()
+            .map(|h| *h.as_bytes())
+            .collect();
+        let stake_txids: Vec<[u8; 32]> = MsgTx::tx_hashes_batch(&block.stransactions)
+            .into_iter()
+            .map(|h| *h.as_bytes())
+            .collect();
+        let blob = match raw_bytes {
+            Some(raw) => PreparedBlob::from_raw_bytes(raw)?,
+            None => PreparedBlob::from_block(&block)?,
+        };
+        Ok(Self {
+            height,
+            block,
+            block_hash,
+            reg_txids,
+            stake_txids,
+            blob,
+        })
+    }
 }
 
 /// Per-tree address balance, UTXO count, and transaction index accumulator.
@@ -468,12 +528,30 @@ impl ChainStore {
 
     // ── Header operations ────────────────────────────────────────────────────
 
-    /// Persists a batch of contiguous headers in a single `redb` write transaction.
+    /// Persists a batch of contiguous headers in a single durable `redb` write transaction.
     pub fn put_headers_batch(&self, headers: &[(u32, HeaderMeta)]) -> Result<()> {
+        self.put_headers_batch_with_durability(headers, true)
+    }
+
+    /// Persists a batch of contiguous headers in a single `redb` write transaction, allowing
+    /// callers during IBD to commit with `Durability::None` between periodic durable checkpoints
+    /// (followed by [`Self::flush_durable`]).
+    ///
+    /// Writes `headers_by_height` sequentially and sorts `(hash, height)` before writing
+    /// `header_height_by_hash` so `redb`'s B-tree inserts walk pages in ascending key order.
+    pub fn put_headers_batch_with_durability(
+        &self,
+        headers: &[(u32, HeaderMeta)],
+        durable: bool,
+    ) -> Result<()> {
         if headers.is_empty() {
             return Ok(());
         }
-        let txn = self.db.begin_write()?;
+        let mut txn = self.db.begin_write()?;
+        if !durable {
+            txn.set_durability(Durability::None)
+                .map_err(|e| DbError::Redb(Box::new(e.into())))?;
+        }
         {
             let mut by_height = txn.open_table(HEADERS_BY_HEIGHT)?;
             let mut by_hash = txn.open_table(HEADER_HEIGHT_BY_HASH)?;
@@ -485,17 +563,47 @@ impl ChainStore {
                 .transpose()?
                 .unwrap_or_default();
 
+            let mut scratch = Vec::with_capacity(256);
+            let mut hash_order: Vec<([u8; 32], u32)> = Vec::with_capacity(headers.len());
+
             for (height, hdr) in headers {
-                by_height.insert(*height, encode(hdr)?.as_slice())?;
-                by_hash.insert(hdr.hash.as_slice(), *height)?;
+                let encoded = encode_into(hdr, &mut scratch)?;
+                by_height.insert(*height, encoded)?;
+                hash_order.push((hdr.hash, *height));
                 if summary.header_height.is_none_or(|cur| *height >= cur) {
                     summary.header_height = Some(*height);
                     summary.header_hash = hdr.hash;
                 }
             }
 
-            meta.insert(META_KEY_SUMMARY, encode(&summary)?.as_slice())?;
+            if hash_order.len() > 1 {
+                hash_order.sort_unstable_by_key(|&(hash, _)| hash);
+            }
+            for (hash, height) in hash_order {
+                by_hash.insert(hash.as_slice(), height)?;
+            }
+
+            let summary_bytes = encode_into(&summary, &mut scratch)?;
+            meta.insert(META_KEY_SUMMARY, summary_bytes)?;
         }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// Commits an empty durable `redb` write transaction, making all preceding relaxed
+    /// (`Durability::None`) header commits durable on disk.
+    pub fn flush_durable(&self) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// Fsyncs the active block blob segment file and commits an empty durable `redb` write
+    /// transaction so all preceding relaxed (`Durability::None`) block commits and their
+    /// referenced blobs are durable on disk.
+    pub fn flush_durable_with_blobs(&self) -> Result<()> {
+        self.blobs.sync()?;
+        let txn = self.db.begin_write()?;
         txn.commit()?;
         Ok(())
     }
@@ -633,16 +741,45 @@ impl ChainStore {
         if blocks.is_empty() {
             return Ok((self.chain_summary()?, Vec::new()));
         }
+        let mut prepared = Vec::with_capacity(blocks.len());
+        for &(height, block) in blocks {
+            let hash = *block.block_hash().as_bytes();
+            prepared.push(PreparedBlock::new(height, block.clone(), hash, None)?);
+        }
+        self.connect_prepared_blocks_batch(&prepared, collect_txids, true)
+    }
+
+    /// Connects and indexes a contiguous batch of pre-verified, pre-hashed, and
+    /// pre-compressed [`PreparedBlock`]s inside a single atomic `redb` transaction.
+    ///
+    /// When `durable` is `false` (during initial block download between periodic checkpoints),
+    /// skips per-batch `blobs.sync()` and commits `redb` with `Durability::None`. On every
+    /// `durable == true` checkpoint (and via [`Self::flush_durable_with_blobs`]), the blob
+    /// segment is fsynced before `redb` commits durably; any crash tail in `blocks/` is
+    /// truncated automatically by `reconcile_blob_tail()` on reopen.
+    pub fn connect_prepared_blocks_batch(
+        &self,
+        blocks: &[PreparedBlock],
+        collect_txids: bool,
+        durable: bool,
+    ) -> Result<(ChainSummary, Vec<Hash>)> {
+        if blocks.is_empty() {
+            return Ok((self.chain_summary()?, Vec::new()));
+        }
 
         let (prev_blob_file, prev_blob_offset) = self.blobs.cursor()?;
         let commit_res = (|| -> Result<(ChainSummary, Vec<Hash>)> {
-            let mut blob_ptrs = Vec::with_capacity(blocks.len());
-            for (_, block) in blocks {
-                blob_ptrs.push(self.blobs.append_block(block)?);
+            let blob_refs: Vec<&PreparedBlob> = blocks.iter().map(|b| &b.blob).collect();
+            let blob_ptrs = self.blobs.append_prepared_refs(&blob_refs)?;
+            if durable {
+                self.blobs.sync()?;
             }
-            self.blobs.sync()?;
 
-            let txn = self.db.begin_write()?;
+            let mut txn = self.db.begin_write()?;
+            if !durable {
+                txn.set_durability(Durability::None)
+                    .map_err(|e| DbError::Redb(Box::new(e.into())))?;
+            }
             let (final_summary, confirmed_txids) = {
                 let mut meta_tbl = txn.open_table(META)?;
                 let mut blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
@@ -668,32 +805,21 @@ impl ChainStore {
 
                 let mut overlay = BatchOverlay::default();
 
-                let mut batch_txids: HashSet<[u8; 32]> = HashSet::new();
-                let mut block_txids = Vec::with_capacity(blocks.len());
-                for (_, block) in blocks {
-                    let reg: Vec<[u8; 32]> = block
-                        .transactions
-                        .iter()
-                        .map(|tx| {
-                            let id = *tx.tx_hash().as_bytes();
-                            batch_txids.insert(id);
-                            id
-                        })
-                        .collect();
-                    let stk: Vec<[u8; 32]> = block
-                        .stransactions
-                        .iter()
-                        .map(|tx| {
-                            let id = *tx.tx_hash().as_bytes();
-                            batch_txids.insert(id);
-                            id
-                        })
-                        .collect();
-                    block_txids.push((reg, stk));
+                let total_txs: usize = blocks
+                    .iter()
+                    .map(|b| b.reg_txids.len() + b.stake_txids.len())
+                    .sum();
+                let mut batch_txids: HashSet<[u8; 32]> = HashSet::with_capacity(total_txs);
+                for b in blocks {
+                    batch_txids.extend(b.reg_txids.iter().copied());
+                    batch_txids.extend(b.stake_txids.iter().copied());
                 }
 
-                let mut external_outpoints: Vec<([u8; 32], u32)> = Vec::new();
-                for &(height, block) in blocks {
+                let mut external_outpoints: Vec<([u8; 32], u32)> =
+                    Vec::with_capacity(total_txs.saturating_mul(2));
+                for pb in blocks {
+                    let height = pb.height;
+                    let block = &pb.block;
                     let treasury_active = self.network.is_treasury_active(height);
                     for (tx_idx_usize, tx) in block.transactions.iter().enumerate() {
                         let tx_index = tx_idx_usize as u32;
@@ -731,9 +857,12 @@ impl ChainStore {
                 external_outpoints.dedup();
                 overlay.prefetch_utxos(&utxos_tbl, &external_outpoints)?;
 
-                for (((height, block), blob_ptr), (reg_txids, stake_txids)) in
-                    blocks.iter().zip(blob_ptrs).zip(&block_txids)
-                {
+                for (pb, blob_ptr) in blocks.iter().zip(blob_ptrs) {
+                    let height = &pb.height;
+                    let block = &pb.block;
+                    let reg_txids = &pb.reg_txids;
+                    let stake_txids = &pb.stake_txids;
+
                     let expected = summary.indexed_height.map_or(0, |h| h + 1);
                     if *height != expected {
                         return Err(DbError::Invariant(format!(
@@ -741,8 +870,7 @@ impl ChainStore {
                         )));
                     }
 
-                    let block_hash = block.block_hash();
-                    let block_hash_bytes = *block_hash.as_bytes();
+                    let block_hash_bytes = pb.block_hash;
                     let prev_hash_bytes = *block.header.prev_block.as_bytes();
                     if *height > 0 && prev_hash_bytes != summary.indexed_hash {
                         return Err(DbError::Invariant(format!(
@@ -1028,9 +1156,10 @@ impl ChainStore {
                 )?;
                 meta_tbl.insert(META_KEY_SUMMARY, encode(&summary)?.as_slice())?;
                 let confirmed_txids = if collect_txids {
-                    block_txids
-                        .into_iter()
-                        .flat_map(|(reg, stk)| reg.into_iter().chain(stk))
+                    blocks
+                        .iter()
+                        .flat_map(|b| b.reg_txids.iter().chain(b.stake_txids.iter()))
+                        .copied()
                         .map(Hash)
                         .collect()
                 } else {
@@ -1049,7 +1178,7 @@ impl ChainStore {
                 return Err(e);
             }
         };
-        self.append_spv_headers_batch(blocks);
+        self.append_spv_headers_from_prepared(blocks);
         Ok((final_summary, confirmed_txids))
     }
 
@@ -1458,9 +1587,9 @@ impl ChainStore {
     }
 
     /// Appends newly committed contiguous block headers to `spv_headers.dat` when the slab
-    /// is already aligned up to `blocks[0].0`. Any mismatch is reconciled lazily on read.
-    fn append_spv_headers_batch(&self, blocks: &[(u32, &MsgBlock)]) {
-        let Some(&(first_h, _)) = blocks.first() else {
+    /// is already aligned up to `blocks[0].height`. Any mismatch is reconciled lazily on read.
+    fn append_spv_headers_from_prepared(&self, blocks: &[PreparedBlock]) {
+        let Some(first) = blocks.first() else {
             return;
         };
         let Ok(mut file) = self.spv_headers.lock() else {
@@ -1469,13 +1598,13 @@ impl ChainStore {
         let Ok(meta) = file.metadata() else {
             return;
         };
-        let expected_offset = u64::from(first_h) * (RAW_HEADER_LEN as u64);
+        let expected_offset = u64::from(first.height) * (RAW_HEADER_LEN as u64);
         if meta.len() != expected_offset {
             return;
         }
         let mut buf = Vec::with_capacity(blocks.len() * RAW_HEADER_LEN);
-        for (_, block) in blocks {
-            buf.extend_from_slice(&block.header.serialize());
+        for pb in blocks {
+            buf.extend_from_slice(&pb.block.header.serialize());
         }
         if file.seek(SeekFrom::Start(expected_offset)).is_ok() && file.write_all(&buf).is_ok() {
             let _ = file.flush();
@@ -2713,10 +2842,11 @@ impl BatchOverlay {
         block_txids_tbl: &mut Table<u32, &[u8]>,
         block_final_state_tbl: &mut Table<u32, &[u8]>,
     ) -> Result<()> {
+        let mut scratch = Vec::with_capacity(512);
         for (h, state) in self.blocks.entries {
             match state {
                 EntryState::FreshInsert(v) | EntryState::DirtyUpdate(v) => {
-                    blocks_tbl.insert(h, encode(&v)?.as_slice())?;
+                    blocks_tbl.insert(h, encode_into(&v, &mut scratch)?)?;
                 }
                 EntryState::DirtyDelete => {
                     blocks_tbl.remove(h)?;
@@ -2738,7 +2868,7 @@ impl BatchOverlay {
         for (txid, state) in self.tx_loc.entries {
             match state {
                 EntryState::FreshInsert(v) | EntryState::DirtyUpdate(v) => {
-                    tx_loc_tbl.insert(txid.as_slice(), encode(&v)?.as_slice())?;
+                    tx_loc_tbl.insert(txid.as_slice(), encode_into(&v, &mut scratch)?)?;
                 }
                 EntryState::DirtyDelete => {
                     tx_loc_tbl.remove(txid.as_slice())?;
@@ -2749,7 +2879,7 @@ impl BatchOverlay {
         for ((txid, vout), state) in self.utxos.entries {
             match state {
                 EntryState::FreshInsert(v) | EntryState::DirtyUpdate(v) => {
-                    utxos_tbl.insert((txid.as_slice(), vout), encode(&v)?.as_slice())?;
+                    utxos_tbl.insert((txid.as_slice(), vout), encode_into(&v, &mut scratch)?)?;
                 }
                 EntryState::DirtyDelete => {
                     utxos_tbl.remove((txid.as_slice(), vout))?;
@@ -2780,8 +2910,10 @@ impl BatchOverlay {
             let had_initial = initial.is_some();
             match muts.apply(initial) {
                 Some(totals) => {
-                    addr_summary_tbl
-                        .insert(ak.as_bytes().as_slice(), encode(&totals)?.as_slice())?;
+                    addr_summary_tbl.insert(
+                        ak.as_bytes().as_slice(),
+                        encode_into(&totals, &mut scratch)?,
+                    )?;
                 }
                 None => {
                     if had_initial {
@@ -2816,7 +2948,7 @@ impl BatchOverlay {
         for (key, state) in self.treasury_events.entries {
             match state {
                 EntryState::FreshInsert(ev) | EntryState::DirtyUpdate(ev) => {
-                    treasury_events_tbl.insert(key, encode(&ev)?.as_slice())?;
+                    treasury_events_tbl.insert(key, encode_into(&ev, &mut scratch)?)?;
                 }
                 EntryState::DirtyDelete => {
                     treasury_events_tbl.remove(key)?;
@@ -2844,7 +2976,7 @@ impl BatchOverlay {
         for (day, state) in self.chart_daily.entries {
             match state {
                 EntryState::FreshInsert(daily) | EntryState::DirtyUpdate(daily) => {
-                    chart_daily_tbl.insert(day, encode(&daily)?.as_slice())?;
+                    chart_daily_tbl.insert(day, encode_into(&daily, &mut scratch)?)?;
                 }
                 EntryState::DirtyDelete => {
                     chart_daily_tbl.remove(day)?;
@@ -2855,7 +2987,7 @@ impl BatchOverlay {
         for (h, state) in self.undo_log.entries {
             match state {
                 EntryState::FreshInsert(undo) | EntryState::DirtyUpdate(undo) => {
-                    undo_tbl.insert(h, encode(&undo)?.as_slice())?;
+                    undo_tbl.insert(h, encode_into(&undo, &mut scratch)?)?;
                 }
                 EntryState::DirtyDelete => {
                     undo_tbl.remove(h)?;

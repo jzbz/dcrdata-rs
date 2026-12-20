@@ -150,7 +150,7 @@ enum Command {
         workers: usize,
 
         /// Number of blocks per `getdata` request chunk.
-        #[arg(long, default_value_t = 16)]
+        #[arg(long, default_value_t = 64)]
         chunk_size: usize,
 
         /// Number of blocks committed per `redb` transaction during IBD.
@@ -582,7 +582,7 @@ async fn main() {
                 workers: workers.max(1),
                 chunk_size: chunk_size.max(1),
                 ibd_batch_size: batch_size.max(1),
-                max_buffered_blocks: batch_size.max(256),
+                max_buffered_blocks: batch_size.saturating_mul(2).max(512),
                 peer_timeout: Duration::from_secs(20),
             };
 

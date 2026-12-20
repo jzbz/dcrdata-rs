@@ -127,6 +127,45 @@ impl DecodedBlockCache {
     }
 }
 
+/// Pre-compressed block payload ready to append directly into a [`BlockBlobStore`]
+/// without running serialization or LZ4 compression on the single indexer thread.
+#[derive(Debug, Clone)]
+pub struct PreparedBlob {
+    /// Framing codec tag (`0 = raw`, `1 = LZ4`).
+    pub codec: u8,
+    /// Compressed (or raw if compression did not shrink) block bytes.
+    pub payload: Vec<u8>,
+    /// Uncompressed serialized block length in bytes.
+    pub raw_len: u32,
+}
+
+impl PreparedBlob {
+    /// Compresses raw serialized block bytes with LZ4 whenever compression shrinks the payload.
+    pub fn from_raw_bytes(raw: &[u8]) -> Result<Self> {
+        let compressed = lz4_flex::block::compress(raw);
+        let (codec, payload) = if compressed.len() < raw.len() {
+            (CODEC_LZ4, compressed)
+        } else {
+            (CODEC_RAW, raw.to_vec())
+        };
+        let _ = u32::try_from(payload.len())
+            .map_err(|_| DbError::Invariant("block payload exceeds 4 GiB".into()))?;
+        let raw_len = u32::try_from(raw.len())
+            .map_err(|_| DbError::Invariant("raw block exceeds 4 GiB".into()))?;
+        Ok(Self {
+            codec,
+            payload,
+            raw_len,
+        })
+    }
+
+    /// Serializes and compresses a [`MsgBlock`] into a [`PreparedBlob`].
+    pub fn from_block(block: &MsgBlock) -> Result<Self> {
+        let raw = block.serialize();
+        Self::from_raw_bytes(&raw)
+    }
+}
+
 /// Append-only LZ4-compressed raw block storage directory.
 pub struct BlockBlobStore {
     dir: PathBuf,
@@ -246,6 +285,87 @@ impl BlockBlobStore {
             compressed_len: payload_len,
             raw_len,
         })
+    }
+
+    /// Appends a batch of pre-compressed [`PreparedBlob`] records to the active segment file
+    /// using one contiguous buffered write per segment (avoiding per-block `seek` + `write_all`
+    /// syscalls), rolling to a new segment file whenever `MAX_SEGMENT_BYTES` would be exceeded.
+    pub fn append_prepared_batch(&self, blobs: &[PreparedBlob]) -> Result<Vec<BlockBlobPtr>> {
+        let refs: Vec<&PreparedBlob> = blobs.iter().collect();
+        self.append_prepared_refs(&refs)
+    }
+
+    /// Appends a slice of borrowed [`PreparedBlob`] records to the active segment file
+    /// using one contiguous buffered write per segment.
+    pub fn append_prepared_refs(&self, blobs: &[&PreparedBlob]) -> Result<Vec<BlockBlobPtr>> {
+        if blobs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut guard = self
+            .writer
+            .lock()
+            .map_err(|_| DbError::Invariant("block blob writer mutex poisoned".into()))?;
+
+        let mut ptrs = Vec::with_capacity(blobs.len());
+        let mut batch_buf: Vec<u8> = Vec::new();
+        let mut idx = 0usize;
+
+        while idx < blobs.len() {
+            let first_payload_len = u32::try_from(blobs[idx].payload.len())
+                .map_err(|_| DbError::Invariant("block payload exceeds 4 GiB".into()))?;
+            let first_record_total = (RECORD_HEADER_BYTES as u64) + u64::from(first_payload_len);
+            if guard.offset > 0 && guard.offset + first_record_total > MAX_SEGMENT_BYTES {
+                guard.file.sync_data()?;
+                let next_id = guard.file_id + 1;
+                let next_path = segment_path(&self.dir, next_id);
+                let next_file = OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(&next_path)?;
+                guard.file_id = next_id;
+                guard.file = next_file;
+                guard.offset = 0;
+            }
+
+            let seg_file_id = guard.file_id;
+            let seg_start_offset = guard.offset;
+            let mut cur_offset = seg_start_offset;
+            batch_buf.clear();
+
+            while idx < blobs.len() {
+                let blob = blobs[idx];
+                let payload_len = u32::try_from(blob.payload.len())
+                    .map_err(|_| DbError::Invariant("block payload exceeds 4 GiB".into()))?;
+                let record_total = (RECORD_HEADER_BYTES as u64) + u64::from(payload_len);
+                if cur_offset > 0 && cur_offset + record_total > MAX_SEGMENT_BYTES {
+                    break;
+                }
+                batch_buf.reserve(RECORD_HEADER_BYTES + blob.payload.len());
+                batch_buf.push(blob.codec);
+                batch_buf.extend_from_slice(&payload_len.to_le_bytes());
+                batch_buf.extend_from_slice(&blob.payload);
+                ptrs.push(BlockBlobPtr {
+                    file_id: seg_file_id,
+                    offset: cur_offset,
+                    compressed_len: payload_len,
+                    raw_len: blob.raw_len,
+                });
+                cur_offset += record_total;
+                idx += 1;
+            }
+
+            guard.file.seek(SeekFrom::Start(seg_start_offset))?;
+            if let Err(e) = guard.file.write_all(&batch_buf) {
+                let _ = guard.file.seek(SeekFrom::Start(seg_start_offset));
+                let _ = guard.file.set_len(seg_start_offset);
+                return Err(e.into());
+            }
+            guard.offset = cur_offset;
+        }
+
+        Ok(ptrs)
     }
 
     /// Flushes and fsyncs the active segment file to disk (called before committing a `redb` batch).
