@@ -826,6 +826,16 @@ impl Mempool {
         store: &ChainStore,
         replace_existing: bool,
     ) -> Option<Arc<MempoolEntry>> {
+        self.insert_inner_with_hook(tx, store, replace_existing, || {})
+    }
+
+    fn insert_inner_with_hook<F: FnOnce()>(
+        &self,
+        tx: MsgTx,
+        store: &ChainStore,
+        replace_existing: bool,
+        before_write_lock: F,
+    ) -> Option<Arc<MempoolEntry>> {
         if !replace_existing && tx.tx_in.len() > MAX_P2P_MEMPOOL_TX_INPUTS {
             return None;
         }
@@ -850,6 +860,8 @@ impl Mempool {
             .try_fold(0u64, |acc, o| u64::try_from(o.value).ok()?.checked_add(acc))?;
 
         let mut missing_parents: Vec<Hash> = Vec::new();
+        let mut confirmed_outpoints: Vec<(Hash, u32)> = Vec::new();
+        let mut mempool_parents: Vec<Hash> = Vec::new();
         let mut verified_inputs = 0usize;
         let total_in_atoms = match tx_kind {
             TxKind::Coinbase | TxKind::TreasuryBase => total_out_atoms,
@@ -898,6 +910,7 @@ impl Mempool {
                         }
                         confirmed_items.push((vin_idx, prev_hash, prev_vout, utxo.value_atoms));
                         confirmed_parent_hashes.push(prev_hash);
+                        confirmed_outpoints.push((prev_hash, prev_vout));
                     } else if let Some(parent_mp) = self.get(&prev_hash) {
                         if ticket_slot {
                             return None;
@@ -930,6 +943,9 @@ impl Mempool {
                         }
                         sum = sum.checked_add(u64::try_from(prev_out.value).ok()?)?;
                         verified_inputs += 1;
+                        if !mempool_parents.contains(&prev_hash) {
+                            mempool_parents.push(prev_hash);
+                        }
                     } else if !missing_candidates.contains(&prev_hash) {
                         missing_candidates.push(prev_hash);
                     }
@@ -1062,6 +1078,7 @@ impl Mempool {
             mix_info,
         });
 
+        before_write_lock();
         let Ok(mut guard) = self.inner.write() else {
             return None;
         };
@@ -1082,6 +1099,23 @@ impl Mempool {
             {
                 return None;
             }
+        }
+        for parent in &mempool_parents {
+            if !guard.entries.contains_key(parent) {
+                return None;
+            }
+        }
+        match store.get_tx_loc(&txid) {
+            Ok(Some(loc)) if !loc.disapproved => return None,
+            Ok(_) => {}
+            Err(_) => return None,
+        }
+        if !confirmed_outpoints.is_empty()
+            && !store
+                .all_utxos_present(&confirmed_outpoints)
+                .unwrap_or(false)
+        {
+            return None;
         }
         if tx_kind == TxKind::TreasurySpend {
             let active_tspends = guard
@@ -1225,5 +1259,215 @@ impl Mempool {
             mix_volume_atoms,
             txs,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dcroxide_wire::{BlockHeader, MsgBlock, OutPoint, TX_TREE_REGULAR, TxIn, TxOut};
+    use tempfile::tempdir;
+
+    fn make_coinbase(height: u32, value: i64) -> MsgTx {
+        MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: dcroxide_stake::TX_VERSION_TREASURY,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash::ZERO,
+                    index: u32::MAX,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: value,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: vec![0x04, height as u8, (height >> 8) as u8, 0x01, 0x02],
+            }],
+            tx_out: vec![TxOut {
+                value,
+                version: 0,
+                pk_script: vec![0x51],
+            }],
+            lock_time: height,
+            expiry: 0,
+        }
+    }
+
+    fn make_block(
+        prev_hash: Hash,
+        height: u32,
+        timestamp: u32,
+        vote_bits: u16,
+        transactions: Vec<MsgTx>,
+    ) -> MsgBlock {
+        MsgBlock {
+            header: BlockHeader {
+                version: 9,
+                prev_block: prev_hash,
+                merkle_root: Hash::ZERO,
+                stake_root: Hash::ZERO,
+                vote_bits,
+                final_state: [0; 6],
+                voters: 0,
+                fresh_stake: 0,
+                revocations: 0,
+                pool_size: 0,
+                bits: 0x207f_ffff,
+                sbits: 2_0000_0000,
+                height,
+                size: 0,
+                timestamp,
+                nonce: height,
+                extra_data: [0; 32],
+                stake_version: 0,
+            },
+            transactions,
+            stransactions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn insert_inner_rechecks_confirmed_tx_utxos_and_mempool_parents_under_write_lock() {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), DcrNetwork::Simnet, 8 * 1024 * 1024).unwrap();
+        let genesis = DcrNetwork::Simnet.params().genesis_block.clone();
+        let cb1 = make_coinbase(1, 10_0000_0000);
+        let cb1_id = cb1.tx_hash();
+        let blk1 = make_block(
+            genesis.block_hash(),
+            1,
+            genesis.header.timestamp + 60,
+            1,
+            vec![cb1],
+        );
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1)])
+            .unwrap();
+
+        let tx1 = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: cb1_id,
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 10_0000_0000,
+                block_height: 1,
+                block_index: 0,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![TxOut {
+                value: 9_9999_0000,
+                version: 0,
+                pk_script: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let tx1_id = tx1.tx_hash();
+        let cb2 = make_coinbase(2, 10_0000_0000);
+        let cb2_id = cb2.tx_hash();
+        let blk2 = make_block(
+            blk1.block_hash(),
+            2,
+            blk1.header.timestamp + 60,
+            1,
+            vec![cb2, tx1.clone()],
+        );
+
+        // 1. Concurrent block commit confirming `tx1` (and spending `cb1_id:0`) right before
+        //    `insert_inner` acquires `self.inner.write()` must cause `insert_inner` to reject.
+        let mp = Mempool::new();
+        let res = mp.insert_inner_with_hook(tx1.clone(), &store, false, || {
+            store.connect_blocks_batch(&[(2, &blk2)]).unwrap();
+            mp.evict_confirmed(&[tx1_id]);
+        });
+        assert!(
+            res.is_none() && !mp.contains(&tx1_id),
+            "already-confirmed tx must not be inserted into mempool after concurrent block commit"
+        );
+
+        // Also direct `insert_or_replace` on an already-confirmed non-disapproved tx must reject.
+        assert!(mp.insert_or_replace(tx1.clone(), &store).is_none());
+
+        // 2. Concurrent eviction of unconfirmed `parent_tx` right before `child_tx` acquires
+        //    `self.inner.write()` must cause `insert_inner` to reject `child_tx`.
+        let parent_tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: cb2_id,
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 10_0000_0000,
+                block_height: 2,
+                block_index: 0,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![TxOut {
+                value: 9_9999_0000,
+                version: 0,
+                pk_script: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let parent_id = parent_tx.tx_hash();
+        let child_tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: parent_id,
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 9_9999_0000,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![TxOut {
+                value: 9_9998_0000,
+                version: 0,
+                pk_script: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let child_id = child_tx.tx_hash();
+        let mp_evict = Mempool::new();
+        assert!(mp_evict.insert(parent_tx, &store).is_some());
+        let child_res = mp_evict.insert_inner_with_hook(child_tx, &store, false, || {
+            mp_evict.evict_confirmed(&[parent_id]);
+        });
+        assert!(
+            child_res.is_none() && !mp_evict.contains(&child_id),
+            "child tx must not be inserted if its unconfirmed mempool parent was evicted before write lock"
+        );
+
+        // 3. When block 3 disapproves block 2's regular tree (`vote_bits = 0`), `tx1` has
+        //    `loc.disapproved == true` and its input UTXO is restored, so `mp.insert(tx1)` must succeed.
+        let cb3 = make_coinbase(3, 10_0000_0000);
+        let blk3 = make_block(
+            blk2.block_hash(),
+            3,
+            blk2.header.timestamp + 60,
+            0,
+            vec![cb3],
+        );
+        store.connect_blocks_batch(&[(3, &blk3)]).unwrap();
+        assert!(
+            mp.insert(tx1, &store).is_some() && mp.contains(&tx1_id),
+            "disapproved regular transaction must still be re-admitted to mempool"
+        );
     }
 }
