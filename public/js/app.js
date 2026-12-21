@@ -368,6 +368,7 @@ wireJsonForm('tool-verify-form', 'tool-verify-out', '/api/v1/tools/verify-messag
   const input = document.getElementById('cmd-input');
   const list = document.getElementById('cmd-list');
   const escBtn = document.getElementById('cmd-esc');
+  const chordToast = document.getElementById('cmd-chord');
   const kbdHint = document.querySelector('[data-cmd-kbd]');
   const topSearchForm = document.querySelector('.topbar .search');
   const topSearchInput = topSearchForm ? topSearchForm.querySelector('input[name="q"]') : null;
@@ -380,24 +381,42 @@ wireJsonForm('tool-verify-form', 'tool-verify-out', '/api/v1/tools/verify-messag
   if (!scrim || !input || !list) return;
 
   const STATIC_ITEMS = [
-    { title: 'Dashboard', subtitle: 'Overview, latest blocks, mempool & network KPIs', href: '/', group: 'Pages', chip: 'Page', keywords: 'home overview main' },
-    { title: 'Blocks', subtitle: 'Browse recent blocks, difficulty & subsidies', href: '/blocks', group: 'Pages', chip: 'Page', keywords: 'chain height' },
-    { title: 'Mempool', subtitle: 'Live unconfirmed transactions & fee rates', href: '/mempool', group: 'Pages', chip: 'Page', keywords: 'unconfirmed tx pending' },
-    { title: 'Staking', subtitle: 'Ticket pool, ticket price & PoS voting', href: '/staking', group: 'Pages', chip: 'Page', keywords: 'pos tickets votes' },
-    { title: 'Privacy', subtitle: 'StakeShuffle CoinShuffle++ mixing & anonymity set', href: '/privacy', group: 'Pages', chip: 'Page', keywords: 'mix coinshuffle cspp anonymity' },
-    { title: 'Treasury', subtitle: 'Decentralized treasury balance, TSpend & TAdd', href: '/treasury', group: 'Pages', chip: 'Page', keywords: 'tspend tadd budget' },
-    { title: 'Governance', subtitle: 'On-chain consensus vote agendas & progress', href: '/governance', group: 'Pages', chip: 'Page', keywords: 'agendas voting' },
-    { title: 'Charts', subtitle: 'Historical supply, fees, staking & privacy charts', href: '/charts', group: 'Pages', chip: 'Page', keywords: 'graphs metrics' },
-    { title: 'World Map', subtitle: 'Global clearnet & Tor P2P node distribution', href: '/map', group: 'Network', chip: 'Map', keywords: 'geo peers globe' },
-    { title: 'Nodes', subtitle: 'Searchable directory of reachable P2P nodes', href: '/map/nodes', group: 'Network', chip: 'Nodes', keywords: 'peers onion tor' },
+    { title: 'Dashboard', subtitle: 'Overview, latest blocks, mempool & network KPIs', href: '/', group: 'Pages', chip: 'G D', chord: 'd', keywords: 'home overview main' },
+    { title: 'Blocks', subtitle: 'Browse recent blocks, difficulty & subsidies', href: '/blocks', group: 'Pages', chip: 'G B', chord: 'b', keywords: 'chain height' },
+    { title: 'Mempool', subtitle: 'Live unconfirmed transactions & fee rates', href: '/mempool', group: 'Pages', chip: 'G M', chord: 'm', keywords: 'unconfirmed tx pending' },
+    { title: 'Staking', subtitle: 'Ticket pool, ticket price & PoS voting', href: '/staking', group: 'Pages', chip: 'G S', chord: 's', keywords: 'pos tickets votes' },
+    { title: 'Privacy', subtitle: 'StakeShuffle CoinShuffle++ mixing & anonymity set', href: '/privacy', group: 'Pages', chip: 'G P', chord: 'p', keywords: 'mix coinshuffle cspp anonymity' },
+    { title: 'Treasury', subtitle: 'Decentralized treasury balance, TSpend & TAdd', href: '/treasury', group: 'Pages', chip: 'G T', chord: 't', keywords: 'tspend tadd budget' },
+    { title: 'Governance', subtitle: 'On-chain consensus vote agendas & progress', href: '/governance', group: 'Pages', chip: 'G V', chord: 'v', keywords: 'agendas voting' },
+    { title: 'Charts', subtitle: 'Historical supply, fees, staking & privacy charts', href: '/charts', group: 'Pages', chip: 'G C', chord: 'c', keywords: 'graphs metrics' },
+    { title: 'World Map', subtitle: 'Global clearnet & Tor P2P node distribution', href: '/map', group: 'Network', chip: 'G W', chord: 'w', keywords: 'geo peers globe' },
+    { title: 'Nodes', subtitle: 'Searchable directory of reachable P2P nodes', href: '/map/nodes', group: 'Network', chip: 'G N', chord: 'n', keywords: 'peers onion tor' },
     { title: 'Tools — Decode / Broadcast / Verify', subtitle: 'Decode raw tx hex, broadcast to P2P & verify message', href: '/tools', group: 'Tools & Actions', chip: 'Tools', keywords: 'rawtx broadcast verify message signature' },
     { title: 'API Reference', subtitle: 'REST /api/v1, Go dcrdata, Insight & Web-SPV docs', href: '/api', group: 'Tools & Actions', chip: 'API', keywords: 'json rest websocket spv' },
     { title: 'Toggle Dark / Light Theme', subtitle: 'Switch color scheme immediately', action: 'theme', group: 'Tools & Actions', chip: 'Theme', dot: 'alt', keywords: 'dark light mode appearance' },
     { title: 'Decred Documentation', subtitle: 'docs.dcr.pw — opens in a new tab', href: 'https://docs.dcr.pw/', external: true, group: 'Tools & Actions', chip: '↗', keywords: 'docs guide help reference' },
   ];
+  const CHORD_ROUTES = new Map(
+    STATIC_ITEMS.filter((it) => it.chord).map((it) => [it.chord, it]),
+  );
+  const CHORD_KEYS_HINT = STATIC_ITEMS
+    .filter((it) => it.chord)
+    .map((it) => it.chord.toUpperCase())
+    .join(' ');
 
   let items = [];
   let selectedIdx = 0;
+  let chordPending = false;
+  let chordTimer = null;
+
+  function clearChord() {
+    chordPending = false;
+    if (chordTimer !== null) {
+      clearTimeout(chordTimer);
+      chordTimer = null;
+    }
+    if (chordToast) chordToast.hidden = true;
+  }
 
   function currentTipHeight() {
     const el = document.querySelector('[data-indexed-height]');
@@ -490,7 +509,7 @@ wireJsonForm('tool-verify-form', 'tool-verify-out', '/api/v1/tools/verify-messag
           order: i,
           item: {
             ...item,
-            chip: !q && item.href && item.href === curPath ? 'Current' : item.chip,
+            chip: !q && !item.chord && item.href && item.href === curPath ? 'Current' : item.chip,
           },
         });
       }
@@ -603,6 +622,7 @@ wireJsonForm('tool-verify-form', 'tool-verify-out', '/api/v1/tools/verify-messag
   }
 
   function openPalette(prefill) {
+    clearChord();
     const initial = typeof prefill === 'string'
       ? prefill
       : (topSearchInput && topSearchInput.value ? topSearchInput.value : '');
@@ -677,25 +697,61 @@ wireJsonForm('tool-verify-form', 'tool-verify-out', '/api/v1/tools/verify-messag
   });
 
   if (typeof document.addEventListener === 'function') {
+    document.addEventListener('click', () => {
+      if (chordPending) clearChord();
+    });
     document.addEventListener('keydown', (e) => {
       if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'k' || e.key === 'K')) {
         e.preventDefault();
+        clearChord();
         if (scrim.hidden) openPalette();
         else closePalette();
         return;
       }
-      if (e.key === 'Escape' && !scrim.hidden) {
-        e.preventDefault();
-        closePalette();
+      if (e.key === 'Escape') {
+        if (!scrim.hidden) {
+          e.preventDefault();
+          closePalette();
+        } else if (chordPending) {
+          e.preventDefault();
+          clearChord();
+        }
         return;
       }
-      if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && scrim.hidden) {
-        const active = document.activeElement;
-        const tag = (active?.tagName || '').toLowerCase();
-        if (tag !== 'input' && tag !== 'textarea' && tag !== 'select' && !active?.isContentEditable) {
+      if (!scrim.hidden || e.ctrlKey || e.metaKey || e.altKey) return;
+
+      const active = document.activeElement;
+      const tag = (active?.tagName || '').toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || active?.isContentEditable) {
+        return;
+      }
+
+      if (e.key === '/') {
+        e.preventDefault();
+        clearChord();
+        openPalette('');
+        return;
+      }
+
+      if (e.repeat) return;
+      const key = (e.key || '').toLowerCase();
+      if (chordPending) {
+        clearChord();
+        const target = CHORD_ROUTES.get(key);
+        if (target) {
           e.preventDefault();
-          openPalette('');
+          runItem(target);
         }
+        return;
+      }
+      if (key === 'g') {
+        e.preventDefault();
+        chordPending = true;
+        if (chordToast) {
+          chordToast.textContent = `G … ${CHORD_KEYS_HINT}`;
+          chordToast.hidden = false;
+        }
+        chordTimer = setTimeout(clearChord, 1000);
       }
     });
   }
