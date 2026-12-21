@@ -32,8 +32,8 @@ const MAX_SPV_HEADERS_COUNT: u32 = dcrdata_db::MAX_RAW_HEADERS_BATCH;
 const MAX_P2P_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum inventory items allowed in a client-originated `getdata` frame on `/ws/p2p`.
 const MAX_CLIENT_GETDATA_ITEMS: usize = 2_048;
-/// Idle timeout for `/ws/p2p` sessions (30 minutes, covering multiple StakeShuffle epochs).
-const P2P_WS_IDLE_TIMEOUT: Duration = Duration::from_mins(30);
+/// Default idle timeout for `/ws/p2p` sessions (30 minutes, covering multiple StakeShuffle epochs).
+pub(crate) const DEFAULT_P2P_WS_IDLE_TIMEOUT: Duration = Duration::from_mins(30);
 
 /// Maximum `dcrtime` JSON request body forwarded (64 KiB).
 const MAX_DCRTIME_REQ_BYTES: usize = 64 * 1024;
@@ -255,6 +255,7 @@ pub async fn ws_p2p_handler(
     };
     let send_timeout = ws_limiter.send_timeout();
     let ping_interval = ws_limiter.ping_interval();
+    let idle_timeout = ws_limiter.p2p_idle_timeout();
 
     ws.max_frame_size(MAX_P2P_WS_FRAME_BYTES)
         .max_message_size(MAX_P2P_WS_FRAME_BYTES)
@@ -266,6 +267,7 @@ pub async fn ws_p2p_handler(
                 ip_permit,
                 send_timeout,
                 ping_interval,
+                idle_timeout,
             )
         })
 }
@@ -305,6 +307,7 @@ async fn handle_ws_p2p(
     _ip_permit: WsIpPermit,
     send_timeout: Duration,
     ping_interval: Duration,
+    idle_timeout: Duration,
 ) {
     let mut shutdown = state.shutdown.clone();
     let start_height = state.sync_status.load().indexed_height;
@@ -369,12 +372,16 @@ async fn handle_ws_p2p(
         return;
     }
 
-    let period = ping_interval.max(Duration::from_secs(5));
+    let period = ping_interval.max(Duration::from_millis(10));
+    let liveness_deadline = period.saturating_mul(2).saturating_add(send_timeout);
+    let idle_timeout = idle_timeout.max(Duration::from_millis(10));
     let mut ws_ping = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-    let mut last_activity = tokio::time::Instant::now();
+    ws_ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_ws_rx = tokio::time::Instant::now();
+    let mut last_p2p_activity = last_ws_rx;
 
     loop {
-        if last_activity.elapsed() >= P2P_WS_IDLE_TIMEOUT {
+        if last_p2p_activity.elapsed() >= idle_timeout {
             debug!("closing idle /ws/p2p session");
             break;
         }
@@ -385,7 +392,14 @@ async fn handle_ws_p2p(
                     break;
                 }
             }
+            () = tokio::time::sleep_until(last_p2p_activity + idle_timeout) => {
+                debug!("closing idle /ws/p2p session");
+                break;
+            }
             _ = ws_ping.tick() => {
+                if last_ws_rx.elapsed() > liveness_deadline || last_p2p_activity.elapsed() >= idle_timeout {
+                    break;
+                }
                 if !send_ws_frame(&mut socket, WsMessage::Ping(Bytes::new()), send_timeout).await {
                     break;
                 }
@@ -428,7 +442,9 @@ async fn handle_ws_p2p(
             ws_in = socket.recv() => {
                 match ws_in {
                     Some(Ok(WsMessage::Binary(bytes))) => {
-                        last_activity = tokio::time::Instant::now();
+                        let now = tokio::time::Instant::now();
+                        last_ws_rx = now;
+                        last_p2p_activity = now;
                         match decode_and_validate_client_frame(&bytes, pver, net) {
                             Ok(msg) => {
                                 if let Err(e) = peer.send(&msg).await {
@@ -443,8 +459,14 @@ async fn handle_ws_p2p(
                             }
                         }
                     }
-                    Some(Ok(WsMessage::Pong(_) | WsMessage::Ping(_) | WsMessage::Text(_))) => {
-                        last_activity = tokio::time::Instant::now();
+                    Some(Ok(WsMessage::Ping(p))) => {
+                        last_ws_rx = tokio::time::Instant::now();
+                        if !send_ws_frame(&mut socket, WsMessage::Pong(p), send_timeout).await {
+                            break;
+                        }
+                    }
+                    Some(Ok(WsMessage::Pong(_) | WsMessage::Text(_))) => {
+                        last_ws_rx = tokio::time::Instant::now();
                     }
                     Some(Ok(WsMessage::Close(_)) | Err(_)) | None => {
                         break;

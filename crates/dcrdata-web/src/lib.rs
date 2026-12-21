@@ -28,6 +28,7 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
     let limiter = RateLimiter::new(rate_limit);
     let ws_limiter = api::WsLimiter::new(rate_limit.max_ws_connections, rate_limit.ws_send_timeout)
         .with_ping_interval(rate_limit.ws_ping_interval)
+        .with_p2p_idle_timeout(rate_limit.p2p_ws_idle_timeout)
         .with_max_per_ip(rate_limit.max_ws_per_ip)
         .with_trust_proxy(rate_limit.trust_proxy);
     let dl_limiter = pages::DownloadLimiter::new(rate_limit.max_concurrent_downloads);
@@ -2772,6 +2773,223 @@ mod tests {
         );
         assert!(spv::resolve_politeia_upstream("records/v1/../../etc/passwd", false).is_none());
         assert!(spv::resolve_politeia_upstream("www/v1/login", false).is_none());
+    }
+
+    #[tokio::test]
+    async fn ws_p2p_closes_silent_no_pong_and_pong_only_idle_clients() {
+        use dcrdata_crawler::{NetworkNode, NetworkSummary};
+        use dcroxide_wire::{
+            MESSAGE_HEADER_SIZE, Message as WireMessage, MsgVersion, NetAddress, PROTOCOL_VERSION,
+            ServiceFlag, read_message, read_message_header, write_message,
+        };
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let p2p_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p2p_addr = p2p_listener.local_addr().unwrap();
+        let net = DcrNetwork::Simnet.currency_net();
+        let _mock_peer = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = p2p_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut hdr_buf = [0u8; MESSAGE_HEADER_SIZE];
+                    if sock.read_exact(&mut hdr_buf).await.is_err() {
+                        return;
+                    }
+                    let Ok(hdr) = read_message_header(&hdr_buf, PROTOCOL_VERSION, net) else {
+                        return;
+                    };
+                    let mut frame = vec![0u8; MESSAGE_HEADER_SIZE + hdr.payload_len as usize];
+                    frame[..MESSAGE_HEADER_SIZE].copy_from_slice(&hdr_buf);
+                    if hdr.payload_len > 0
+                        && sock
+                            .read_exact(&mut frame[MESSAGE_HEADER_SIZE..])
+                            .await
+                            .is_err()
+                    {
+                        return;
+                    }
+                    let Ok((WireMessage::Version(v), _)) =
+                        read_message(&frame, PROTOCOL_VERSION, net)
+                    else {
+                        return;
+                    };
+                    let reply_ver = write_message(
+                        &WireMessage::Version(MsgVersion {
+                            protocol_version: PROTOCOL_VERSION as i32,
+                            services: ServiceFlag::NODE_NETWORK,
+                            timestamp: v.timestamp,
+                            addr_you: NetAddress::default(),
+                            addr_me: NetAddress::default(),
+                            nonce: v.nonce.wrapping_add(1),
+                            user_agent: "/dcrd:2.1.7/".into(),
+                            last_block: 10,
+                            disable_relay_tx: false,
+                        }),
+                        PROTOCOL_VERSION,
+                        net,
+                    )
+                    .unwrap();
+                    let reply_ack =
+                        write_message(&WireMessage::VerAck, PROTOCOL_VERSION, net).unwrap();
+                    let _ = sock.write_all(&reply_ver).await;
+                    let _ = sock.write_all(&reply_ack).await;
+                    let _ = sock.flush().await;
+                    let mut sink = [0u8; 512];
+                    while let Ok(n) = sock.read(&mut sink).await {
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let snap = NetworkSnapshot {
+            summary: NetworkSummary {
+                total_reachable: 1,
+                total_discovered: 1,
+                full_node_count: 1,
+                ipv4_count: 1,
+                ..NetworkSummary::default()
+            },
+            nodes: vec![NetworkNode {
+                key: p2p_addr.to_string(),
+                host: p2p_addr.ip().to_string(),
+                port: p2p_addr.port(),
+                net_type: "ipv4".into(),
+                user_agent: "/dcrd:2.1.7/".into(),
+                protocol_version: PROTOCOL_VERSION as i32,
+                services: ServiceFlag::NODE_NETWORK.0,
+                is_full_node: true,
+                start_height: 10,
+                latency_ms: 1,
+                country_code: String::new(),
+                country_name: String::new(),
+                city: String::new(),
+                lat: 0.0,
+                lon: 0.0,
+                asn: String::new(),
+                first_seen: 1,
+                last_seen: 1,
+                last_success: 1,
+            }],
+        };
+
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), DcrNetwork::Simnet, 8 * 1024 * 1024).unwrap());
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let app = build_router_with_config(
+            test_state_with_shutdown(store, DcrNetwork::Simnet, snap, shutdown_rx.clone()),
+            RateLimitConfig {
+                max_ws_per_ip: 1,
+                ws_ping_interval: Duration::from_millis(40),
+                ws_send_timeout: Duration::from_millis(40),
+                p2p_ws_idle_timeout: Duration::from_millis(220),
+                ..RateLimitConfig::default()
+            },
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut stop_rx = shutdown_rx;
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                while !*stop_rx.borrow_and_update() {
+                    if stop_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await;
+        });
+
+        let upgrade_req = format!(
+            "GET /ws/p2p HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+
+        let mut s1 = TcpStream::connect(addr).await.unwrap();
+        s1.write_all(upgrade_req.as_bytes()).await.unwrap();
+        let mut ready_buf = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut tmp = [0u8; 512];
+            loop {
+                let n = s1.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "server closed before sending /ws/p2p ready frame");
+                ready_buf.extend_from_slice(&tmp[..n]);
+                if String::from_utf8_lossy(&ready_buf).contains("\"ready\"") {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for /ws/p2p ready frame");
+
+        // 1. Silent client ignoring server Ping frames must be closed after liveness deadline (~120ms).
+        let closed = tokio::time::timeout(Duration::from_millis(600), async {
+            let mut tmp = [0u8; 256];
+            loop {
+                match s1.read(&mut tmp).await {
+                    Ok(0) | Err(_) => return true,
+                    Ok(_) => {}
+                }
+            }
+        })
+        .await
+        .expect(
+            "silent /ws/p2p client that ignores Ping frames must be closed within liveness deadline",
+        );
+        assert!(closed);
+        drop(s1);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        // 2. Client that answers every server Ping with a masked RFC 6455 Pong (0x8a, 0x80, mask=0)
+        //    but sends zero binary P2P frames must still be closed at p2p_ws_idle_timeout (~220ms),
+        //    proving Pong keepalives no longer reset the P2P session idle timer.
+        let mut s2 = TcpStream::connect(addr).await.unwrap();
+        s2.write_all(upgrade_req.as_bytes()).await.unwrap();
+        let mut ready2 = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut tmp = [0u8; 512];
+            loop {
+                let n = s2.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "second /ws/p2p upgrade must acquire freed IP slot");
+                ready2.extend_from_slice(&tmp[..n]);
+                if String::from_utf8_lossy(&ready2).contains("\"ready\"") {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for second /ws/p2p ready frame");
+
+        let pong_closed = tokio::time::timeout(Duration::from_millis(800), async {
+            let mut tmp = [0u8; 256];
+            loop {
+                match s2.read(&mut tmp).await {
+                    Ok(0) | Err(_) => return true,
+                    Ok(n) => {
+                        if (tmp[0] & 0x0f) == 0x09 {
+                            // Empty masked client Pong frame (FIN|Pong = 0x8a, MASK|0 = 0x80, 4-byte zero mask)
+                            let _ = s2.write_all(&[0x8a, 0x80, 0, 0, 0, 0]).await;
+                        } else if (tmp[0] & 0x0f) == 0x08 || tmp[..n].contains(&0x88) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("Pong-only /ws/p2p client sending no binary P2P frames must close at p2p_ws_idle_timeout");
+        assert!(pong_closed);
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(1), server_handle).await;
     }
 
     #[tokio::test]

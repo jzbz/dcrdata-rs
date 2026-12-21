@@ -880,6 +880,7 @@ pub struct WsLimiter {
     trust_proxy: bool,
     send_timeout: Duration,
     ping_interval: Duration,
+    p2p_idle_timeout: Duration,
 }
 
 impl WsLimiter {
@@ -892,12 +893,19 @@ impl WsLimiter {
             trust_proxy: false,
             send_timeout,
             ping_interval: DEFAULT_WS_PING_INTERVAL,
+            p2p_idle_timeout: crate::spv::DEFAULT_P2P_WS_IDLE_TIMEOUT,
         }
     }
 
     /// Sets the interval between server-initiated WebSocket `Ping` keepalive frames.
     pub fn with_ping_interval(mut self, interval: Duration) -> Self {
         self.ping_interval = interval;
+        self
+    }
+
+    /// Sets the session idle timeout for `/ws/p2p` binary Decred P2P relay frames.
+    pub fn with_p2p_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.p2p_idle_timeout = timeout;
         self
     }
 
@@ -941,6 +949,10 @@ impl WsLimiter {
 
     pub(crate) const fn ping_interval(&self) -> Duration {
         self.ping_interval
+    }
+
+    pub(crate) const fn p2p_idle_timeout(&self) -> Duration {
+        self.p2p_idle_timeout
     }
 }
 

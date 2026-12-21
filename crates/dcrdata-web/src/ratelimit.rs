@@ -50,6 +50,8 @@ pub struct RateLimitConfig {
     pub ws_send_timeout: Duration,
     /// Interval between server-initiated WebSocket `Ping` keepalive frames on `/ws`.
     pub ws_ping_interval: Duration,
+    /// Session idle timeout for `/ws/p2p` clients that send no binary Decred P2P frames.
+    pub p2p_ws_idle_timeout: Duration,
 }
 
 impl Default for RateLimitConfig {
@@ -69,6 +71,7 @@ impl Default for RateLimitConfig {
             max_ws_per_ip: 16,
             ws_send_timeout: Duration::from_secs(10),
             ws_ping_interval: Duration::from_secs(30),
+            p2p_ws_idle_timeout: crate::spv::DEFAULT_P2P_WS_IDLE_TIMEOUT,
         }
     }
 }
