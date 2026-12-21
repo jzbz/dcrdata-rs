@@ -3566,4 +3566,91 @@ assert.equal(outEl.textContent, 'HTTP 502: Bad Gateway');
             String::from_utf8_lossy(&out.stderr)
         );
     }
+
+    #[test]
+    fn brand_title_autofit_scales_medium_and_wraps_very_long_titles() {
+        let app_js = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../public/js/app.js")
+            .canonicalize()
+            .unwrap();
+        let script = r"
+import { pathToFileURL } from 'node:url';
+import assert from 'node:assert/strict';
+
+let resizeHandler = null;
+let baseWidthAt17Px = 95; // e.g. 'data.dcr.pw'
+const classes = new Set();
+const attrs = new Map();
+const brandEl = {
+  textContent: 'data.dcr.pw',
+  clientWidth: 158,
+  style: { fontSize: '' },
+  classList: {
+    add(c) { classes.add(c); },
+    remove(c) { classes.delete(c); },
+    contains(c) { return classes.has(c); },
+  },
+  removeAttribute(k) { attrs.delete(k); },
+  set title(v) { attrs.set('title', v); },
+  get title() { return attrs.get('title') || ''; },
+  get scrollWidth() {
+    if (classes.has('is-wrapped')) return this.clientWidth;
+    const px = this.style.fontSize ? parseFloat(this.style.fontSize) : 17;
+    return Math.ceil((baseWidthAt17Px * px) / 17);
+  },
+};
+
+globalThis.window = {
+  addEventListener(ev, fn) {
+    if (ev === 'resize') resizeHandler = fn;
+  },
+};
+globalThis.document = {
+  querySelector(sel) {
+    if (sel === '.brand .name') return brandEl;
+    return null;
+  },
+  getElementById: () => null,
+};
+
+await import(pathToFileURL(process.argv[1]).href);
+assert.ok(resizeHandler, 'fitBrandName must listen for window resize');
+
+// 1. Short title ('data.dcr.pw', 95px <= 158px) keeps default 17px without wrapping.
+assert.equal(brandEl.style.fontSize, '');
+assert.equal(classes.has('is-wrapped'), false);
+assert.equal(brandEl.title, '');
+
+// 2. Long hostname ('data.decredcommunity.org', 218px at 17px) scales down to 12px on 1 line.
+brandEl.textContent = 'data.decredcommunity.org';
+baseWidthAt17Px = 218;
+resizeHandler();
+assert.equal(brandEl.style.fontSize, '12px');
+assert.equal(classes.has('is-wrapped'), false);
+assert.ok(brandEl.scrollWidth <= brandEl.clientWidth);
+
+// 3. Very long title (340px at 17px, <12px on 1 line) switches to 2-line wrap + tooltip.
+brandEl.textContent = 'explorer.testnet.decredcommunity.org';
+baseWidthAt17Px = 340;
+resizeHandler();
+assert.equal(brandEl.style.fontSize, '');
+assert.equal(classes.has('is-wrapped'), true);
+assert.equal(brandEl.title, 'explorer.testnet.decredcommunity.org');
+";
+        let out = match std::process::Command::new("node")
+            .args(["--input-type=module", "-e", script])
+            .arg(&app_js)
+            .output()
+        {
+            Ok(o) => o,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => panic!("failed spawning node: {e}"),
+        };
+        assert!(
+            out.status.success(),
+            "public/js/app.js fitBrandName test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
