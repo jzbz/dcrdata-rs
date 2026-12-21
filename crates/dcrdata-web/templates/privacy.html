@@ -1,0 +1,186 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Privacy &amp; StakeShuffle Mixing</h1>
+    <p class="page-sub">CoinShuffle++ (CSPP) mixing rounds, mixed ticket splits, live anonymity set, and denomination analytics</p>
+  </div>
+  <div class="flex">
+    <a class="btn" href="/charts">All Charts</a>
+    <a class="btn" href="/api/v1/privacy">JSON</a>
+  </div>
+</div>
+
+<section class="kpi-grid kpi-grid-3">
+  <div class="kpi">
+    <div class="label">Anonymity Set (Mixed Supply)</div>
+    <div class="value">{{ anonymity_set_dcr }} <span class="text-muted" style="font-size:13px">DCR</span></div>
+    <div class="sub">{{ mixed_percent }}% of {{ total_issued_dcr }} DCR issued</div>
+    <div class="bar mt-2"><div class="bar-fill" style="width:{{ mixed_bar_pct }}%"></div></div>
+  </div>
+  <div class="kpi">
+    <div class="label">Live Mixed Tickets</div>
+    <div class="value">{{ mixed_ticket_dcr }} <span class="text-muted" style="font-size:13px">DCR</span></div>
+    <div class="sub">{{ mixed_ticket_count|commas }} tickets ({{ mixed_ticket_pool_pct }}% of {{ pool_size|commas }} pool)</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Unspent Mixed UTXOs</div>
+    <div class="value">{{ mixed_utxo_count|commas }}</div>
+    <div class="sub">Active CSPP, split, ticket, vote &amp; revocation outputs</div>
+  </div>
+  <div class="kpi">
+    <div class="label">CoinShuffle++ Mixes</div>
+    <div class="value">{{ total_mix_txs|commas }}</div>
+    <div class="sub">{{ total_mix_volume_dcr }} DCR · {{ total_mix_outputs|commas }} outputs</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Mixed Ticket Splits</div>
+    <div class="value">{{ total_mixed_split_txs|commas }}</div>
+    <div class="sub">{{ total_split_volume_dcr }} DCR · {{ total_split_outputs|commas }} outputs</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Latest UTC Day Mixing</div>
+    <div class="value">{{ latest_day_volume_dcr }} <span class="text-muted" style="font-size:13px">DCR</span></div>
+    <div class="sub">{{ latest_day_mix_txs|commas }} mixes · {{ latest_day_split_txs|commas }} splits · {{ latest_day_outputs|commas }} outputs</div>
+  </div>
+</section>
+
+{% if charts.is_empty() %}
+<section class="panel">
+  <div class="panel-head"><h2>Mixing History Charts</h2></div>
+  <div class="empty">No StakeShuffle mixing history indexed yet.</div>
+</section>
+{% else %}
+<div class="grid-2">
+  {% for c in charts %}
+  <section class="panel">
+    <div class="panel-head">
+      <h2>{{ c.title }}</h2>
+      <span class="mono" style="font-weight:600">{{ c.latest_fmt }}</span>
+    </div>
+    <div class="panel-body">
+      <svg class="chart-svg" viewBox="0 0 600 220" preserveAspectRatio="none" role="img" aria-label="{{ c.title }}">
+        <polygon points="{{ c.area_pts }}" fill="{{ c.color }}" fill-opacity="0.16"/>
+        <polyline points="{{ c.line_pts }}" fill="none" stroke="{{ c.color }}" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
+      </svg>
+      <div class="flex mt-2" style="justify-content:space-between;font-size:12px">
+        <span class="text-muted mono">Min: {{ c.min_fmt }}</span>
+        <span class="text-muted mono">Max: {{ c.max_fmt }}</span>
+      </div>
+    </div>
+  </section>
+  {% endfor %}
+</div>
+{% endif %}
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>CoinShuffle++ Denomination Breakdown</h2>
+    <span class="text-muted mono" style="font-size:12px">2^36 down to 2^18 atoms · {{ mix_day_count|commas }} UTC days</span>
+  </div>
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+        <tr>
+          <th>Denomination (DCR)</th>
+          <th>Power</th>
+          <th class="num">Mix Txs</th>
+          <th class="num">Mixed Outputs</th>
+          <th class="num">Total Volume (DCR)</th>
+          <th>Volume Share</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for d in denominations %}
+        <tr>
+          <td class="mono" style="font-weight:600">{{ d.denom_dcr }}</td>
+          <td class="mono text-muted">2^{{ d.exponent }}</td>
+          <td class="num">{{ d.tx_count|commas }}</td>
+          <td class="num">{{ d.output_count|commas }}</td>
+          <td class="num">{{ d.volume_dcr }}</td>
+          <td>
+            <div class="denom-share">
+              <div class="bar"><div class="bar-fill" style="width:{{ d.bar_pct }}%"></div></div>
+              <span class="mono text-muted" style="font-size:12px">{{ d.share_pct }}%</span>
+            </div>
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-head"><h2>StakeShuffle Protocol &amp; Accounting</h2></div>
+  <div class="panel-body kv-grid">
+    <div class="kv"><div class="k">Protocol</div><div class="v">StakeShuffle (CoinShuffle++ / DiceMix Light)</div></div>
+    <div class="kv"><div class="k">CSPP Detection</div><div class="v">≥ 3 inputs, ≥ 3 equal power-of-2 outputs covering ≥ half of outputs</div></div>
+    <div class="kv"><div class="k">Mixed Ticket Split</div><div class="v">≥ 3 outputs at <code>sBits + 2,980</code> atoms and ≥ 3 other outputs</div></div>
+    <div class="kv"><div class="k">Stake Propagation</div><div class="v">Tickets (<code>SStx</code>), Votes (<code>SSGen</code>), and Revocations (<code>SSRtx</code>) stay mixed when all inputs are mixed</div></div>
+    <div class="kv">
+      <div class="k">First Indexed Mix</div>
+      <div class="v mono">
+        {% if let Some(h) = first_mix_height %}
+          <a class="link" href="/block/{{ h }}">#{{ h|commas }}</a>
+        {% else %}
+          —
+        {% endif %}
+      </div>
+    </div>
+    <div class="kv">
+      <div class="k">Latest Indexed Mix</div>
+      <div class="v mono">
+        {% if let Some(h) = last_mix_height %}
+          <a class="link" href="/block/{{ h }}">#{{ h|commas }}</a>
+        {% else %}
+          —
+        {% endif %}
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>Recent Mixing Transactions</h2>
+    <span class="text-muted mono" style="font-size:12px">Latest {{ recent_events.len()|commas }}</span>
+  </div>
+  {% if recent_events.is_empty() %}
+    <div class="empty">No CoinShuffle++ or mixed ticket-split transactions indexed yet.</div>
+  {% else %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+        <tr>
+          <th>Block</th>
+          <th>Kind</th>
+          <th>Txid</th>
+          <th class="num">Denom (DCR)</th>
+          <th class="num">Outputs</th>
+          <th class="num">Mixed Volume (DCR)</th>
+          <th class="num">In / Out</th>
+          <th class="num">Fee (DCR)</th>
+          <th>Time</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for ev in recent_events %}
+        <tr>
+          <td class="mono"><a class="link" href="/block/{{ ev.height }}">#{{ ev.height|commas }}</a></td>
+          <td><span class="{{ ev.badge_class }}">{{ ev.kind_label }}</span></td>
+          <td class="mono"><a class="link" href="/tx/{{ ev.txid }}">{{ ev.txid_short }}</a></td>
+          <td class="num">{{ ev.denom_dcr }}</td>
+          <td class="num">{{ ev.mix_count|commas }}</td>
+          <td class="num">{{ ev.volume_dcr }}</td>
+          <td class="num">{{ ev.vin_count }} / {{ ev.vout_count }}</td>
+          <td class="num">{{ ev.fee_dcr }}</td>
+          <td class="mono text-muted" style="font-size:12px">{{ ev.time_utc }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

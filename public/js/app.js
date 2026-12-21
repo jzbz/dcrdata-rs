@@ -69,6 +69,7 @@ function fmtUtc(ts) {
 function renderMempool(snap) {
   if (!mempoolRoot || !snap || typeof snap !== 'object') return;
   const countEl = mempoolRoot.querySelector('[data-mp-count]');
+  const mixSubEl = mempoolRoot.querySelector('[data-mp-mix-sub]');
   const bytesEl = mempoolRoot.querySelector('[data-mp-bytes]');
   const feesEl = mempoolRoot.querySelector('[data-mp-fees]');
   const votesEl = mempoolRoot.querySelector('[data-mp-votes]');
@@ -77,6 +78,10 @@ function renderMempool(snap) {
   if (!panelEl) return;
 
   if (countEl) countEl.textContent = fmtInt(snap.tx_count);
+  if (mixSubEl) {
+    const mixCnt = Number(snap.mix_tx_count) || 0;
+    mixSubEl.textContent = mixCnt > 0 ? `${fmtInt(mixCnt)} mixing tx · Live P2P stream` : 'Live P2P stream';
+  }
   if (bytesEl) bytesEl.textContent = fmtInt(snap.total_bytes);
   if (feesEl) feesEl.textContent = fmtDcr(snap.total_fees_atoms);
   if (votesEl) votesEl.textContent = fmtInt(snap.vote_count);
@@ -133,6 +138,13 @@ function renderMempool(snap) {
     typeBadge.className = KIND_BADGE_CLASS[tx.tx_kind] || 'badge';
     typeBadge.textContent = tx.tx_kind_label || tx.tx_kind || 'Regular';
     tdType.appendChild(typeBadge);
+    if (tx.mix_kind_label) {
+      tdType.appendChild(document.createTextNode(' '));
+      const mixBadge = document.createElement('span');
+      mixBadge.className = tx.mix_kind === 'mixed_split' ? 'badge badge-violet' : 'badge badge-teal';
+      mixBadge.textContent = tx.mix_kind_label;
+      tdType.appendChild(mixBadge);
+    }
     tr.appendChild(tdType);
 
     const tdOut = document.createElement('td');

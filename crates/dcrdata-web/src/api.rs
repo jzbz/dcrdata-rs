@@ -11,7 +11,10 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use base64::Engine as _;
-use dcrdata_db::{AddrKey, TxKind, classify_standalone_tx};
+use dcrdata_db::{
+    AddrKey, CSPP_DENOM_EXPONENTS, CSPP_DENOMINATIONS, TxKind, classify_mix_tx,
+    classify_standalone_tx,
+};
 use dcroxide_chainhash::{Hash, hash_b};
 use dcroxide_dcrec::secp256k1::ecdsa;
 use dcroxide_txscript::stdaddr::{
@@ -60,6 +63,7 @@ pub async fn api_index(State(state): State<AppState>) -> Response {
             { "method": "GET",  "path": "/api/v1/address/{addr}",       "description": "Address totals and up to 200 UTXOs" },
             { "method": "GET",  "path": "/api/v1/mempool",              "description": "Live mempool snapshot" },
             { "method": "GET",  "path": "/api/v1/staking",              "description": "Live ticket price, pool size, and PoS staking totals" },
+            { "method": "GET",  "path": "/api/v1/privacy",              "description": "StakeShuffle / CoinShuffle++ live anonymity set, mixed tickets, denominations, daily series, and recent mix transactions" },
             { "method": "GET",  "path": "/api/v1/treasury",             "description": "Decentralized treasury balance, totals, and recent TAdd/TSpend events" },
             { "method": "GET",  "path": "/api/v1/agendas",              "description": "On-chain consensus deployment agendas and SSGen vote tallies" },
             { "method": "GET",  "path": "/api/v1/charts",               "description": "Daily chain statistics time series" },
@@ -95,6 +99,7 @@ pub async fn api_index(State(state): State<AppState>) -> Response {
 /// `GET /api/v1/status` — returns chain, staking, treasury, mempool, and network-map health summary.
 pub async fn api_status(State(state): State<AppState>) -> Response {
     let summary = state.store.chain_summary().unwrap_or_default();
+    let mix = state.store.mixing_summary().unwrap_or_default();
     let sync = state.sync_status.load();
     let mp = state.mempool.snapshot();
     let net = state.crawler_snap.load();
@@ -117,6 +122,14 @@ pub async fn api_status(State(state): State<AppState>) -> Response {
             "total_txs": summary.total_txs,
             "total_issued_atoms": summary.total_issued_atoms,
             "total_issued_dcr": fmt_dcr(summary.total_issued_atoms),
+            "anonymity_set_atoms": mix.anonymity_set_atoms,
+            "anonymity_set_dcr": fmt_dcr(mix.anonymity_set_atoms),
+            "mixed_percent": mix.mixed_percent(summary.total_issued_atoms),
+            "mixed_utxo_count": mix.mixed_utxo_count,
+            "mixed_ticket_atoms": mix.mixed_ticket_atoms,
+            "mixed_ticket_count": mix.mixed_ticket_count,
+            "total_mix_txs": mix.total_mix_txs,
+            "total_mixed_split_txs": mix.total_mixed_split_txs,
             "ticket_price_atoms": summary.current_sbits,
             "ticket_price_dcr": fmt_dcr(summary.current_sbits),
             "ticket_pool_size": summary.current_pool_size,
@@ -281,8 +294,19 @@ pub async fn api_tx(State(state): State<AppState>, Path(txid_str): Path<String>)
     };
 
     let store_bg = Arc::clone(&state.store);
-    if let Ok(Ok(Some((loc, tx)))) =
-        tokio::task::spawn_blocking(move || store_bg.read_tx(&txid)).await
+    if let Ok(Ok(Some((loc, tx, sbits)))) = tokio::task::spawn_blocking(move || {
+        store_bg.read_tx(&txid).map(|opt| {
+            opt.map(|(loc, tx)| {
+                let sbits = store_bg
+                    .get_block_meta(loc.height)
+                    .ok()
+                    .flatten()
+                    .map_or(0, |m| m.sbits);
+                (loc, tx, sbits)
+            })
+        })
+    })
+    .await
     {
         let vote_meta = (loc.tx_kind == TxKind::Vote).then(|| {
             json!({
@@ -290,6 +314,20 @@ pub async fn api_tx(State(state): State<AppState>, Path(txid_str): Path<String>)
                 "vote_bits": dcroxide_stake::ssgen_vote_bits(&tx),
             })
         });
+        let mixing_meta = (loc.tree == 0 && loc.tx_kind == TxKind::Regular)
+            .then(|| classify_mix_tx(&tx, sbits))
+            .flatten()
+            .map(|m| {
+                json!({
+                    "kind": m.kind.api_name(),
+                    "kind_label": m.kind.label(),
+                    "denom_atoms": m.denom_atoms,
+                    "denom_dcr": fmt_dcr(m.denom_atoms),
+                    "mix_count": m.mix_count,
+                    "mixed_volume_atoms": m.mixed_volume_atoms(),
+                    "mixed_volume_dcr": fmt_dcr(m.mixed_volume_atoms()),
+                })
+            });
         return Json(json!({
             "txid": txid.to_string(),
             "confirmed": !loc.disapproved,
@@ -309,11 +347,23 @@ pub async fn api_tx(State(state): State<AppState>, Path(txid_str): Path<String>)
             "vin_count": tx.tx_in.len(),
             "vout_count": tx.tx_out.len(),
             "vote": vote_meta,
+            "mixing": mixing_meta,
         }))
         .into_response();
     }
 
     if let Some(entry) = state.mempool.get(&txid) {
+        let mixing_meta = entry.mix_info.map(|m| {
+            json!({
+                "kind": m.kind.api_name(),
+                "kind_label": m.kind.label(),
+                "denom_atoms": m.denom_atoms,
+                "denom_dcr": fmt_dcr(m.denom_atoms),
+                "mix_count": m.mix_count,
+                "mixed_volume_atoms": m.mixed_volume_atoms(),
+                "mixed_volume_dcr": fmt_dcr(m.mixed_volume_atoms()),
+            })
+        });
         return Json(json!({
             "txid": txid.to_string(),
             "confirmed": false,
@@ -329,6 +379,7 @@ pub async fn api_tx(State(state): State<AppState>, Path(txid_str): Path<String>)
             "first_seen": entry.first_seen,
             "vin_count": entry.tx.tx_in.len(),
             "vout_count": entry.tx.tx_out.len(),
+            "mixing": mixing_meta,
         }))
         .into_response();
     }
@@ -409,6 +460,118 @@ pub async fn api_staking(State(state): State<AppState>) -> Response {
         "stake_diff_window_size": params.stake_diff_window_size,
         "ticket_maturity": params.ticket_maturity,
         "ticket_expiry": params.ticket_expiry,
+    }))
+    .into_response()
+}
+
+/// `GET /api/v1/privacy`
+#[allow(clippy::cast_precision_loss)]
+pub async fn api_privacy(State(state): State<AppState>) -> Response {
+    let summary = state.store.chain_summary().unwrap_or_default();
+    let mix = state.store.mixing_summary().unwrap_or_default();
+    let recent_events: Vec<_> = state
+        .store
+        .list_mix_events(100)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|ev| {
+            json!({
+                "height": ev.height,
+                "tx_index": ev.tx_index,
+                "txid": Hash(ev.txid).to_string(),
+                "time": ev.time,
+                "kind": ev.kind.api_name(),
+                "kind_label": ev.kind.label(),
+                "denom_atoms": ev.denom_atoms,
+                "denom_dcr": fmt_dcr(ev.denom_atoms),
+                "mix_count": ev.mix_count,
+                "mixed_volume_atoms": ev.mixed_volume_atoms(),
+                "mixed_volume_dcr": fmt_dcr(ev.mixed_volume_atoms()),
+                "vin_count": ev.vin_count,
+                "vout_count": ev.vout_count,
+                "total_out_atoms": ev.total_out_atoms,
+                "fee_atoms": ev.fee_atoms,
+            })
+        })
+        .collect();
+    let daily: Vec<_> = state
+        .store
+        .list_daily_mix_stats()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(day, d)| {
+            json!({
+                "day": day,
+                "block_count": d.block_count,
+                "mix_tx_count": d.mix_tx_count,
+                "mixed_split_tx_count": d.mixed_split_tx_count,
+                "mix_volume_atoms": d.mix_volume_atoms,
+                "split_volume_atoms": d.split_volume_atoms,
+                "mix_outputs": d.mix_outputs,
+                "split_outputs": d.split_outputs,
+                "end_anonymity_set_atoms": d.end_anonymity_set_atoms,
+                "end_mixed_ticket_atoms": d.end_mixed_ticket_atoms,
+                "end_total_issued_atoms": d.end_total_issued_atoms,
+                "end_mixed_percent": d.end_mixed_percent(),
+            })
+        })
+        .collect();
+
+    let total_cspp_vol = mix.total_mix_volume_atoms;
+    let denominations: Vec<_> = (0..CSPP_DENOMINATIONS.len())
+        .map(|i| {
+            let denom = CSPP_DENOMINATIONS[i];
+            let vol = denom.saturating_mul(mix.denom_output_counts[i]);
+            let share = if total_cspp_vol > 0 {
+                (vol as f64 / total_cspp_vol as f64) * 100.0
+            } else {
+                0.0
+            };
+            json!({
+                "exponent": CSPP_DENOM_EXPONENTS[i],
+                "denom_atoms": denom,
+                "denom_dcr": fmt_dcr(denom),
+                "tx_count": mix.denom_tx_counts[i],
+                "output_count": mix.denom_output_counts[i],
+                "volume_atoms": vol,
+                "volume_dcr": fmt_dcr(vol),
+                "volume_share_percent": share,
+            })
+        })
+        .collect();
+
+    let mixed_ticket_pool_percent = if summary.current_pool_size > 0 {
+        ((mix.mixed_ticket_count as f64 / f64::from(summary.current_pool_size)) * 100.0)
+            .clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+
+    Json(json!({
+        "indexed_height": summary.indexed_height,
+        "total_issued_atoms": summary.total_issued_atoms,
+        "anonymity_set_atoms": mix.anonymity_set_atoms,
+        "anonymity_set_dcr": fmt_dcr(mix.anonymity_set_atoms),
+        "mixed_percent": mix.mixed_percent(summary.total_issued_atoms),
+        "mixed_utxo_count": mix.mixed_utxo_count,
+        "mixed_ticket_atoms": mix.mixed_ticket_atoms,
+        "mixed_ticket_dcr": fmt_dcr(mix.mixed_ticket_atoms),
+        "mixed_ticket_count": mix.mixed_ticket_count,
+        "ticket_pool_size": summary.current_pool_size,
+        "mixed_ticket_pool_percent": mixed_ticket_pool_percent,
+        "total_mix_txs": mix.total_mix_txs,
+        "total_mixed_split_txs": mix.total_mixed_split_txs,
+        "total_mix_volume_atoms": mix.total_mix_volume_atoms,
+        "total_mix_volume_dcr": fmt_dcr(mix.total_mix_volume_atoms),
+        "total_split_volume_atoms": mix.total_split_volume_atoms,
+        "total_split_volume_dcr": fmt_dcr(mix.total_split_volume_atoms),
+        "total_mix_outputs": mix.total_mix_outputs,
+        "total_split_outputs": mix.total_split_outputs,
+        "first_mix_height": mix.first_mix_height,
+        "last_mix_height": mix.last_mix_height,
+        "denominations": denominations,
+        "recent_events": recent_events,
+        "daily": daily,
     }))
     .into_response()
 }

@@ -12,7 +12,7 @@
   <div class="kpi">
     <div class="label">Transactions</div>
     <div class="value" data-mp-count>{{ tx_count|commas }}</div>
-    <div class="sub">Live P2P stream</div>
+    <div class="sub" data-mp-mix-sub>{% if mix_tx_count > 0 %}{{ mix_tx_count|commas }} mixing tx · {% endif %}Live P2P stream</div>
   </div>
   <div class="kpi">
     <div class="label">Total Size</div>
@@ -51,7 +51,10 @@
       {% for t in txs %}
         <tr>
           <td class="mono"><a class="link" href="/tx/{{ t.txid }}">{{ t.txid_short }}</a></td>
-          <td><span class="{{ t.badge_class }}">{{ t.tx_kind_label }}</span></td>
+          <td>
+            <span class="{{ t.badge_class }}">{{ t.tx_kind_label }}</span>
+            {% if let Some(ml) = t.mix_badge_label %}<span class="{{ t.mix_badge_class }}">{{ ml }}</span>{% endif %}
+          </td>
           <td class="num">{{ t.out_dcr }}</td>
           <td class="num">{{ t.fee_dcr }}</td>
           <td class="num">{{ t.size|commas }} B</td>

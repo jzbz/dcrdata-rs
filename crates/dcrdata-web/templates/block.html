@@ -119,7 +119,10 @@
             <a class="link" href="/tx/{{ t.txid }}">{{ t.txid_short }}</a>
             {% if t.disapproved %}<span class="badge badge-rose">Disapproved</span>{% endif %}
           </td>
-          <td><span class="{{ t.badge_class }}">{{ t.kind_label }}</span></td>
+          <td>
+            <span class="{{ t.badge_class }}">{{ t.kind_label }}</span>
+            {% if let Some(ml) = t.mix_badge_label %}<span class="{{ t.mix_badge_class }}">{{ ml }}</span>{% endif %}
+          </td>
           <td class="num">{{ t.vin_count }} / {{ t.vout_count }}</td>
           <td class="num">{{ t.out_dcr }}</td>
           <td class="num">{{ t.fee_dcr }}</td>

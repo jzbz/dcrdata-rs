@@ -7,6 +7,9 @@
   </div>
   <div class="flex">
     <span class="{{ badge_class }}">{{ kind_label }}</span>
+    {% if let Some(ml) = mix_kind_label %}
+      <span class="{{ mix_badge_class }}">{{ ml }}</span>
+    {% endif %}
     <span class="badge">{{ tree_label }} Tree</span>
     {% if disapproved %}
       <span class="badge badge-rose">Disapproved by Stakeholders</span>
@@ -51,6 +54,27 @@
     <div class="sub">Locktime {{ lock_time }} · Expiry {{ expiry }}</div>
   </div>
 </section>
+
+{% if let Some(ml) = mix_kind_label %}
+<section class="panel">
+  <div class="panel-head">
+    <h2>StakeShuffle Mixing Metadata</h2>
+    <a class="link" href="/privacy">Privacy analytics →</a>
+  </div>
+  <div class="panel-body kv-grid">
+    <div class="kv"><div class="k">Mix Type</div><div class="v"><span class="{{ mix_badge_class }}">{{ ml }}</span></div></div>
+    {% if let Some(d) = mix_denom_dcr %}
+      <div class="kv"><div class="k">Mix Denomination</div><div class="v mono">{{ d }} DCR</div></div>
+    {% endif %}
+    {% if let Some(c) = mix_count %}
+      <div class="kv"><div class="k">Mixed Outputs</div><div class="v mono">{{ c|commas }}</div></div>
+    {% endif %}
+    {% if let Some(v) = mix_volume_dcr %}
+      <div class="kv"><div class="k">Total Mixed Volume</div><div class="v mono">{{ v }} DCR</div></div>
+    {% endif %}
+  </div>
+</section>
+{% endif %}
 
 {% if let Some(vv) = vote_version %}
 <section class="panel">
@@ -123,7 +147,10 @@
               <span class="text-muted">{{ out.script_kind }}</span>
             {% endif %}
           </td>
-          <td><span class="badge">{{ out.script_kind }}</span></td>
+          <td>
+            <span class="badge">{{ out.script_kind }}</span>
+            {% if out.is_mixed %}<span class="badge badge-cyan">Mixed</span>{% endif %}
+          </td>
           <td class="num">{{ out.value_dcr }}</td>
           <td class="mono">
             {% if disapproved %}

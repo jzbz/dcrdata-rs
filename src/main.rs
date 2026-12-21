@@ -297,6 +297,11 @@ async fn main() {
             broadcast_rps,
             broadcast_burst,
         } => {
+            if let Err(e) = store.backfill_mixing() {
+                error!("failed backfilling StakeShuffle mixing index: {e}");
+                std::process::exit(1);
+            }
+
             let crawler_store = match CrawlerStore::open(&cli.data_dir) {
                 Ok(s) => Arc::new(s),
                 Err(e) => {
@@ -519,6 +524,21 @@ async fn main() {
                     s.treasury_tadd_count,
                     s.treasury_tspend_count
                 );
+                let mix_backfilled = store.mixing_backfilled_height().ok().flatten();
+                if s.indexed_height.is_some() && mix_backfilled != s.indexed_height {
+                    println!(
+                        "mixing:         backfill pending (run `dcrdata serve` or `dcrdata sync` to build)"
+                    );
+                } else if let Ok(mix) = store.mixing_summary() {
+                    println!(
+                        "mixing:         anon_set={} DCR ({:.1}%) mixed_tickets={} mixes={} splits={}",
+                        fmt_dcr(mix.anonymity_set_atoms),
+                        mix.mixed_percent(s.total_issued_atoms),
+                        mix.mixed_ticket_count,
+                        mix.total_mix_txs,
+                        mix.total_mixed_split_txs
+                    );
+                }
                 println!("crawled_nodes:  {crawled_count}");
             }
             Err(e) => {
@@ -574,6 +594,11 @@ async fn main() {
             headers_only,
             once,
         } => {
+            if let Err(e) = store.backfill_mixing() {
+                error!("failed backfilling StakeShuffle mixing index: {e}");
+                std::process::exit(1);
+            }
+
             let mut cfg = SyncConfig::for_network(cli.network);
             cfg.connect_peers = connect_peers;
             cfg.max_height = max_height;

@@ -43,6 +43,7 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
         .route("/address/{addr}", get(pages::address_page))
         .route("/download/address/{addr_csv}", get(pages::address_csv))
         .route("/staking", get(pages::staking_page))
+        .route("/privacy", get(pages::privacy_page))
         .route("/treasury", get(pages::treasury_page))
         .route("/governance", get(pages::governance_page))
         .route("/map", get(pages::map_page))
@@ -61,6 +62,7 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
         .route("/api/v1/address/{addr}", get(api::api_address))
         .route("/api/v1/mempool", get(api::api_mempool))
         .route("/api/v1/staking", get(api::api_staking))
+        .route("/api/v1/privacy", get(api::api_privacy))
         .route("/api/v1/treasury", get(api::api_treasury))
         .route("/api/v1/agendas", get(api::api_agendas))
         .route("/api/v1/charts", get(api::api_charts))
@@ -230,6 +232,7 @@ mod tests {
             "/block/0",
             "/mempool",
             "/staking",
+            "/privacy",
             "/treasury",
             "/governance",
             "/map",
@@ -244,6 +247,7 @@ mod tests {
             "/api/v1/block/best",
             "/api/v1/mempool",
             "/api/v1/staking",
+            "/api/v1/privacy",
             "/api/v1/treasury",
             "/api/v1/agendas",
             "/api/v1/charts",
@@ -2768,5 +2772,355 @@ mod tests {
         );
         assert!(spv::resolve_politeia_upstream("records/v1/../../etc/passwd", false).is_none());
         assert!(spv::resolve_politeia_upstream("www/v1/login", false).is_none());
+    }
+
+    #[tokio::test]
+    async fn privacy_page_dashboard_and_api_render_mixing_stats() {
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), DcrNetwork::Simnet, 16 * 1024 * 1024).unwrap());
+        let genesis = DcrNetwork::Simnet.params().genesis_block.clone();
+
+        let p2pkh = |h: [u8; 20]| {
+            let mut s = vec![OP_DUP, OP_HASH160, OP_DATA_20];
+            s.extend_from_slice(&h);
+            s.extend_from_slice(&[OP_EQUALVERIFY, OP_CHECKSIG]);
+            s
+        };
+        let alice = [0x91; 20];
+        let bob = [0x92; 20];
+        let carol = [0x93; 20];
+
+        // Block 1: Coinbase creating three 20 DCR UTXOs (vout 1, 2, 3 after vout 0 height OP_RETURN).
+        let make_cb_op_ret = |h: u32| {
+            let mut s = vec![0x6a, 0x0c];
+            s.extend_from_slice(&h.to_le_bytes());
+            s.extend_from_slice(&[0u8; 8]);
+            TxOut {
+                value: 0,
+                version: 0,
+                pk_script: s,
+            }
+        };
+        let mut cb1 = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 3,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash::ZERO,
+                    index: u32::MAX,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 60_0000_0000,
+                block_height: NULL_BLOCK_HEIGHT,
+                block_index: NULL_BLOCK_INDEX,
+                signature_script: vec![1, 0, 0, 0],
+            }],
+            tx_out: vec![
+                make_cb_op_ret(1),
+                TxOut {
+                    value: 20_0000_0000,
+                    version: 0,
+                    pk_script: p2pkh(alice),
+                },
+                TxOut {
+                    value: 20_0000_0000,
+                    version: 0,
+                    pk_script: p2pkh(bob),
+                },
+                TxOut {
+                    value: 20_0000_0000,
+                    version: 0,
+                    pk_script: p2pkh(carol),
+                },
+            ],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let cb1_id = cb1.tx_hash();
+        let blk1 = MsgBlock {
+            header: BlockHeader {
+                version: 9,
+                prev_block: genesis.block_hash(),
+                merkle_root: Hash::ZERO,
+                stake_root: Hash::ZERO,
+                vote_bits: 0x0001,
+                final_state: [0; 6],
+                voters: 0,
+                fresh_stake: 0,
+                revocations: 0,
+                pool_size: 100,
+                bits: 0x207f_ffff,
+                sbits: 5_0000_0000,
+                height: 1,
+                size: 0,
+                timestamp: 1_700_000_000,
+                nonce: 1,
+                extra_data: [0; 32],
+                stake_version: 11,
+            },
+            transactions: vec![cb1.clone()],
+            stransactions: vec![],
+        };
+
+        // Block 2: CoinShuffle++ mix (4 x 2^30 = 42.94967296 DCR mixed + 2 change).
+        let d30 = (1u64 << 30) as i64;
+        let mix_tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: [1u32, 2, 3]
+                .into_iter()
+                .map(|idx| TxIn {
+                    previous_out_point: OutPoint {
+                        hash: cb1_id,
+                        index: idx,
+                        tree: TX_TREE_REGULAR,
+                    },
+                    sequence: u32::MAX,
+                    value_in: 20_0000_0000,
+                    block_height: 1,
+                    block_index: 0,
+                    signature_script: vec![0x51],
+                })
+                .collect(),
+            tx_out: vec![
+                TxOut {
+                    value: d30,
+                    version: 0,
+                    pk_script: p2pkh(alice),
+                },
+                TxOut {
+                    value: d30,
+                    version: 0,
+                    pk_script: p2pkh(bob),
+                },
+                TxOut {
+                    value: d30,
+                    version: 0,
+                    pk_script: p2pkh(carol),
+                },
+                TxOut {
+                    value: d30,
+                    version: 0,
+                    pk_script: p2pkh(alice),
+                },
+                TxOut {
+                    value: 800_000_000,
+                    version: 0,
+                    pk_script: p2pkh(bob),
+                },
+                TxOut {
+                    value: 905_022_704,
+                    version: 0,
+                    pk_script: p2pkh(carol),
+                },
+            ],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let mix_txid = mix_tx.tx_hash();
+        cb1.tx_in[0].signature_script = vec![2, 0, 0, 0];
+        cb1.tx_out = vec![
+            make_cb_op_ret(2),
+            TxOut {
+                value: 10_0001_0000,
+                version: 0,
+                pk_script: p2pkh(alice),
+            },
+        ];
+        let blk2 = MsgBlock {
+            header: BlockHeader {
+                prev_block: blk1.block_hash(),
+                height: 2,
+                timestamp: 1_700_000_300,
+                nonce: 2,
+                ..blk1.header
+            },
+            transactions: vec![cb1, mix_tx],
+            stransactions: vec![],
+        };
+
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1), (2, &blk2)])
+            .unwrap();
+
+        let app = build_router(test_state(
+            store,
+            DcrNetwork::Simnet,
+            NetworkSnapshot::default(),
+        ));
+
+        // 1. Dashboard renders StakeShuffle summary panel and sidebar Privacy link.
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let dash_html = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(dash_html.contains(r#"href="/privacy""#));
+        assert!(dash_html.contains("StakeShuffle Privacy &amp; Mixing"));
+        assert!(dash_html.contains("42.94"));
+
+        // 2. /privacy renders KPIs, SVG charts, denomination table, and recent mix tx.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/privacy")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let priv_html = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(priv_html.contains("Privacy &amp; StakeShuffle Mixing"));
+        assert!(priv_html.contains("CoinShuffle++ Denomination Breakdown"));
+        assert!(priv_html.contains("10.73741824"));
+        assert!(priv_html.contains(&mix_txid.to_string()));
+        assert!(priv_html.contains("Anonymity Set (Mixed Supply, DCR)"));
+
+        // 3. /api/v1/privacy returns structured JSON with exact totals & 10 denominations.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/privacy")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let priv_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(priv_json["anonymity_set_atoms"], 4 * (1u64 << 30));
+        assert_eq!(priv_json["mixed_utxo_count"], 4);
+        assert_eq!(priv_json["total_mix_txs"], 1);
+        assert_eq!(priv_json["denominations"].as_array().unwrap().len(), 10);
+        assert_eq!(priv_json["recent_events"].as_array().unwrap().len(), 1);
+        assert_eq!(priv_json["daily"].as_array().unwrap().len(), 1);
+
+        // 4. /api/v1/status includes additive mixing fields.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let status_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status_json["anonymity_set_atoms"], 4 * (1u64 << 30));
+        assert_eq!(status_json["total_mix_txs"], 1);
+
+        // 5. /tx/{mix_txid}, /api/v1/tx/{mix_txid}, /block/2, and /charts surface mixing metadata.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/tx/{mix_txid}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let tx_html = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(tx_html.contains("StakeShuffle Mixing Metadata"));
+        assert!(tx_html.contains("CoinShuffle++"));
+        assert!(tx_html.contains("badge-cyan\">Mixed<"));
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/tx/{mix_txid}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let tx_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tx_json["mixing"]["kind"], "coinshuffle");
+        assert_eq!(tx_json["mixing"]["mix_count"], 4);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/block/2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let blk_html = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(blk_html.contains("CoinShuffle++"));
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/charts")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let charts_html = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(charts_html.contains("Anonymity Set (Mixed Supply, DCR)"));
+        assert!(charts_html.contains("Daily Mixed Volume (DCR)"));
     }
 }

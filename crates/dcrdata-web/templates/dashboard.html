@@ -3,9 +3,10 @@
 <div class="page-head">
   <div>
     <h1>Decred Network Overview</h1>
-    <p class="page-sub">Pure-Rust P2P explorer · BLAKE3 hybrid PoW/PoS · decentralized treasury · global node map</p>
+    <p class="page-sub">Pure-Rust P2P explorer · BLAKE3 hybrid PoW/PoS · StakeShuffle privacy · decentralized treasury · global node map</p>
   </div>
   <div class="flex">
+    <a class="btn" href="/privacy">Privacy</a>
     <a class="btn" href="/map">World Map</a>
     <a class="btn" href="/governance">Governance</a>
     <a class="btn btn-primary" href="/blocks">All Blocks</a>
@@ -21,7 +22,7 @@
   <div class="kpi">
     <div class="label">Issued Supply</div>
     <div class="value">{{ total_issued }} <span class="text-muted" style="font-size:13px">DCR</span></div>
-    <div class="sub">{{ total_txs }} indexed transactions</div>
+    <div class="sub">{{ mixed_percent }}% mixed · {{ total_txs }} indexed transactions</div>
   </div>
   <div class="kpi">
     <div class="label">Ticket Price</div>
@@ -42,6 +43,38 @@
     <div class="label">Live Mempool</div>
     <div class="value">{{ mempool_count|commas }}</div>
     <div class="sub">{{ mempool_bytes }} B · {{ mempool_votes|commas }} votes · {{ mempool_tickets|commas }} tickets</div>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>StakeShuffle Privacy &amp; Mixing</h2>
+    <a class="link" href="/privacy">Full analytics →</a>
+  </div>
+  <div class="panel-body">
+    <div class="kv-grid">
+      <div class="kv">
+        <div class="k">Mixed Supply (Anonymity Set)</div>
+        <div class="v mono kv-val-lg">{{ anonymity_set_dcr }} <span class="text-muted" style="font-size:12px">DCR</span></div>
+        <div class="sub text-muted" style="font-size:12px;margin-top:3px">{{ mixed_percent }}% of issued supply · {{ mixed_utxo_count|commas }} UTXOs</div>
+        <div class="bar mt-2"><div class="bar-fill" style="width:{{ mixed_bar_pct }}%"></div></div>
+      </div>
+      <div class="kv">
+        <div class="k">Live Mixed Tickets</div>
+        <div class="v mono kv-val-lg">{{ mixed_ticket_dcr }} <span class="text-muted" style="font-size:12px">DCR</span></div>
+        <div class="sub text-muted" style="font-size:12px;margin-top:3px">{{ mixed_ticket_count|commas }} mixed tickets ({{ mixed_ticket_pool_pct }}% of pool)</div>
+      </div>
+      <div class="kv">
+        <div class="k">Latest Day Mix Volume</div>
+        <div class="v mono kv-val-lg">{{ latest_day_mix_volume_dcr }} <span class="text-muted" style="font-size:12px">DCR</span></div>
+        <div class="sub text-muted" style="font-size:12px;margin-top:3px">{{ latest_day_mix_txs|commas }} mixes · {{ latest_day_split_txs|commas }} ticket splits</div>
+      </div>
+      <div class="kv">
+        <div class="k">Cumulative StakeShuffle</div>
+        <div class="v mono kv-val-lg">{{ total_mix_txs|commas }} <span class="text-muted" style="font-size:12px">mixes</span></div>
+        <div class="sub text-muted" style="font-size:12px;margin-top:3px">{{ total_mixed_split_txs|commas }} splits · {{ total_mix_volume_dcr }} DCR volume</div>
+      </div>
+    </div>
   </div>
 </section>
 
@@ -108,7 +141,10 @@
         {% for t in mempool_txs %}
           <tr>
             <td class="mono"><a class="link" href="/tx/{{ t.txid }}">{{ t.txid_short }}</a></td>
-            <td><span class="{{ t.badge_class }}">{{ t.tx_kind_label }}</span></td>
+            <td>
+              <span class="{{ t.badge_class }}">{{ t.tx_kind_label }}</span>
+              {% if let Some(ml) = t.mix_badge_label %}<span class="{{ t.mix_badge_class }}">{{ ml }}</span>{% endif %}
+            </td>
             <td class="num">{{ t.out_dcr }}</td>
             <td class="num">{{ t.size|commas }} B</td>
           </tr>

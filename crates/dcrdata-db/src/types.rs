@@ -882,6 +882,361 @@ pub struct ChainSummary {
     pub treasury_tspend_count: u64,
 }
 
+// ── StakeShuffle / CoinShuffle++ (CSPP) mixing analytics ─────────────────────
+
+/// Standard CoinShuffle++ (CSPP) power-of-two split-point denominations in atoms,
+/// ordered from largest (`2^36` ≈ `687.19476736 DCR`) to smallest (`2^18` ≈ `0.00262144 DCR`),
+/// matching `decred/dcrdata`'s `txhelpers/cspp.go`.
+pub const CSPP_DENOMINATIONS: [u64; 10] = [
+    1u64 << 36,
+    1u64 << 34,
+    1u64 << 32,
+    1u64 << 30,
+    1u64 << 28,
+    1u64 << 26,
+    1u64 << 24,
+    1u64 << 22,
+    1u64 << 20,
+    1u64 << 18,
+];
+
+/// Binary exponents corresponding 1-to-1 with [`CSPP_DENOMINATIONS`].
+pub const CSPP_DENOM_EXPONENTS: [u8; 10] = [36, 34, 32, 30, 28, 26, 24, 22, 20, 18];
+
+/// Default solo ticket purchase transaction fee in atoms (`298 B * 10 atoms/B = 2,980`),
+/// added to `sBits` when detecting mixed ticket-purchase split transactions (`txhelpers/cspp.go`).
+pub const SOLO_TICKET_MIX_FEE: i64 = 2_980;
+
+/// Bit flag in `mixed_utxos` marking a live ticket submission output (`OP_SSTX`).
+pub const MIX_UTXO_FLAG_TICKET: u8 = 0x01;
+/// Bit flag in `mixed_utxos` marking an output created in the stake tree (`tree == 1`).
+pub const MIX_UTXO_FLAG_STAKE_TREE: u8 = 0x02;
+
+/// Maps a standard CoinShuffle++ denomination in atoms to its `0..10` index in
+/// [`CSPP_DENOMINATIONS`], or `None` if `atoms` is not a standard split-point denomination.
+#[inline]
+#[must_use]
+pub const fn cspp_denom_index(atoms: u64) -> Option<usize> {
+    if !atoms.is_power_of_two() {
+        return None;
+    }
+    let tz = atoms.trailing_zeros();
+    if tz < 18 || tz > 36 || (tz & 1) != 0 {
+        return None;
+    }
+    Some(((36 - tz) / 2) as usize)
+}
+
+/// Classification of a confirmed or unconfirmed StakeShuffle mixing transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MixTxKind {
+    /// Standard CoinShuffle++ power-of-two denomination mix transaction.
+    CoinShuffle,
+    /// Mixed ticket-purchase split transaction preparing equal `sBits + 2,980` ticket outputs.
+    MixedSplit,
+}
+
+impl MixTxKind {
+    /// Human-readable display label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CoinShuffle => "CoinShuffle++",
+            Self::MixedSplit => "Mixed Split",
+        }
+    }
+
+    /// Compact table badge label.
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::CoinShuffle => "Mix",
+            Self::MixedSplit => "Split",
+        }
+    }
+
+    /// Stable JSON API identifier.
+    #[must_use]
+    pub const fn api_name(self) -> &'static str {
+        match self {
+            Self::CoinShuffle => "coinshuffle",
+            Self::MixedSplit => "mixed_split",
+        }
+    }
+}
+
+/// Detected StakeShuffle mixing metadata for a single regular-tree transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MixTxInfo {
+    /// Mixing transaction subtype (`CoinShuffle` or `MixedSplit`).
+    pub kind: MixTxKind,
+    /// Mixed output denomination in atoms (standard power-of-2 or `sBits + 2,980`).
+    pub denom_atoms: u64,
+    /// Number of outputs matching `denom_atoms`.
+    pub mix_count: u32,
+}
+
+impl MixTxInfo {
+    /// Total mixed output volume in atoms (`denom_atoms * mix_count`).
+    #[inline]
+    #[must_use]
+    pub const fn mixed_volume_atoms(self) -> u64 {
+        self.denom_atoms.saturating_mul(self.mix_count as u64)
+    }
+}
+
+/// Detects a standard CoinShuffle++ (CSPP) mix transaction, matching `txhelpers.IsMixTx`:
+/// at least 3 inputs, at least 3 outputs, and the largest standard CSPP denomination with
+/// at least 3 outputs accounts for at least half (`tx_out.len() / 2`) of all outputs.
+#[must_use]
+pub fn is_mix_tx(tx: &MsgTx) -> Option<MixTxInfo> {
+    let out_len = tx.tx_out.len();
+    if out_len < 3 || tx.tx_in.len() < 3 {
+        return None;
+    }
+    let mut counts = [0u32; CSPP_DENOMINATIONS.len()];
+    for out in &tx.tx_out {
+        if out.value <= 0 {
+            continue;
+        }
+        if let Some(idx) = cspp_denom_index(out.value as u64) {
+            counts[idx] = counts[idx].saturating_add(1);
+        }
+    }
+    let min_half = (out_len / 2) as u32;
+    for (idx, &count) in counts.iter().enumerate() {
+        if count >= 3 {
+            return (count >= min_half).then_some(MixTxInfo {
+                kind: MixTxKind::CoinShuffle,
+                denom_atoms: CSPP_DENOMINATIONS[idx],
+                mix_count: count,
+            });
+        }
+    }
+    None
+}
+
+/// Detects a mixed ticket-purchase split transaction, matching `txhelpers.IsMixedSplitTx`:
+/// at least 3 inputs, at least 6 outputs, at least 3 outputs equal to
+/// `ticket_price + SOLO_TICKET_MIX_FEE`, and at least 3 other outputs.
+#[must_use]
+pub fn is_mixed_split_tx(tx: &MsgTx, ticket_price: i64) -> Option<MixTxInfo> {
+    if ticket_price <= 0 || tx.tx_out.len() < 6 || tx.tx_in.len() < 3 {
+        return None;
+    }
+    let ticket_out_amt = ticket_price.checked_add(SOLO_TICKET_MIX_FEE)?;
+    let mut num_tickets = 0u32;
+    for out in &tx.tx_out {
+        if out.value == ticket_out_amt {
+            num_tickets = num_tickets.saturating_add(1);
+        }
+    }
+    let num_other = (tx.tx_out.len() as u32).saturating_sub(num_tickets);
+    if num_tickets >= 3 && num_other >= 3 {
+        Some(MixTxInfo {
+            kind: MixTxKind::MixedSplit,
+            denom_atoms: ticket_out_amt as u64,
+            mix_count: num_tickets,
+        })
+    } else {
+        None
+    }
+}
+
+/// Classifies a non-coinbase regular-tree transaction as either a standard CoinShuffle++
+/// mix or a mixed ticket-purchase split transaction.
+#[must_use]
+pub fn classify_mix_tx(tx: &MsgTx, ticket_price: i64) -> Option<MixTxInfo> {
+    is_mix_tx(tx).or_else(|| is_mixed_split_tx(tx, ticket_price))
+}
+
+/// Indexed StakeShuffle mixing transaction record stored in `mix_events`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MixEvent {
+    /// Block height containing this mixing transaction.
+    pub height: u32,
+    /// Regular-tree transaction index within the block.
+    pub tx_index: u32,
+    /// Transaction hash (internal byte order).
+    pub txid: [u8; 32],
+    /// Block header Unix timestamp (seconds).
+    pub time: u32,
+    /// Mixing subtype (`CoinShuffle` or `MixedSplit`).
+    pub kind: MixTxKind,
+    /// Mixed denomination value in atoms.
+    pub denom_atoms: u64,
+    /// Number of outputs matching `denom_atoms`.
+    pub mix_count: u32,
+    /// Total transaction input count.
+    pub vin_count: u32,
+    /// Total transaction output count.
+    pub vout_count: u32,
+    /// Sum of all transaction outputs in atoms.
+    pub total_out_atoms: u64,
+    /// Transaction fee in atoms.
+    pub fee_atoms: u64,
+}
+
+impl MixEvent {
+    /// Mixed output volume in atoms (`denom_atoms * mix_count`).
+    #[inline]
+    #[must_use]
+    pub const fn mixed_volume_atoms(&self) -> u64 {
+        self.denom_atoms.saturating_mul(self.mix_count as u64)
+    }
+}
+
+/// Per-UTC-day StakeShuffle mixing statistics stored in `mix_daily`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DailyMixStats {
+    /// Number of blocks indexed on this UTC day after mixing began.
+    pub block_count: u32,
+    /// Confirmed standard CoinShuffle++ mix transactions on this UTC day.
+    pub mix_tx_count: u64,
+    /// Confirmed mixed ticket-purchase split transactions on this UTC day.
+    pub mixed_split_tx_count: u64,
+    /// Total standard CoinShuffle++ mixed output volume in atoms on this UTC day.
+    pub mix_volume_atoms: u64,
+    /// Total mixed ticket-split output volume in atoms on this UTC day.
+    pub split_volume_atoms: u64,
+    /// Total standard CoinShuffle++ equal-denomination outputs on this UTC day.
+    pub mix_outputs: u64,
+    /// Total mixed ticket-split outputs on this UTC day.
+    pub split_outputs: u64,
+    /// Live anonymity set (unspent mixed UTXOs in atoms) at the end of this UTC day.
+    pub end_anonymity_set_atoms: u64,
+    /// Live mixed tickets (`OP_SSTX` atoms) at the end of this UTC day.
+    pub end_mixed_ticket_atoms: u64,
+    /// Cumulative issued supply in atoms at the end of this UTC day.
+    pub end_total_issued_atoms: u64,
+}
+
+impl DailyMixStats {
+    /// Combined CoinShuffle++ and mixed ticket-split transaction count for the day.
+    #[inline]
+    #[must_use]
+    pub const fn total_tx_count(&self) -> u64 {
+        self.mix_tx_count.saturating_add(self.mixed_split_tx_count)
+    }
+
+    /// Combined CoinShuffle++ and mixed ticket-split output volume in atoms for the day.
+    #[inline]
+    #[must_use]
+    pub const fn total_volume_atoms(&self) -> u64 {
+        self.mix_volume_atoms
+            .saturating_add(self.split_volume_atoms)
+    }
+
+    /// Combined mixed outputs created on this UTC day.
+    #[inline]
+    #[must_use]
+    pub const fn total_outputs(&self) -> u64 {
+        self.mix_outputs.saturating_add(self.split_outputs)
+    }
+
+    /// End-of-day mixed supply percentage (`0.0..=100.0`).
+    #[inline]
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn end_mixed_percent(&self) -> f64 {
+        if self.end_total_issued_atoms == 0 {
+            0.0
+        } else {
+            ((self.end_anonymity_set_atoms as f64 / self.end_total_issued_atoms as f64) * 100.0)
+                .clamp(0.0, 100.0)
+        }
+    }
+}
+
+/// Global StakeShuffle / CoinShuffle++ mixing summary stored in `meta["mixing_summary"]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MixingSummary {
+    /// Current live anonymity set: sum of all unspent mixed UTXOs in atoms
+    /// (CSPP outputs, mixed ticket splits, mixed tickets, mixed vote/revocation outputs).
+    pub anonymity_set_atoms: u64,
+    /// Count of currently unspent mixed UTXOs.
+    pub mixed_utxo_count: u64,
+    /// Total atoms locked in currently unspent mixed tickets (`OP_SSTX`).
+    pub mixed_ticket_atoms: u64,
+    /// Count of currently unspent mixed tickets (`OP_SSTX`).
+    pub mixed_ticket_count: u64,
+    /// Cumulative confirmed standard CoinShuffle++ mix transactions.
+    pub total_mix_txs: u64,
+    /// Cumulative confirmed mixed ticket-purchase split transactions.
+    pub total_mixed_split_txs: u64,
+    /// Cumulative CoinShuffle++ mixed output volume in atoms.
+    pub total_mix_volume_atoms: u64,
+    /// Cumulative mixed ticket-split output volume in atoms.
+    pub total_split_volume_atoms: u64,
+    /// Cumulative CoinShuffle++ mixed outputs created.
+    pub total_mix_outputs: u64,
+    /// Cumulative mixed ticket-split outputs created.
+    pub total_split_outputs: u64,
+    /// Per-denomination confirmed CoinShuffle++ transaction counts (indexed like [`CSPP_DENOMINATIONS`]).
+    pub denom_tx_counts: [u64; 10],
+    /// Per-denomination confirmed CoinShuffle++ mixed output counts (indexed like [`CSPP_DENOMINATIONS`]).
+    pub denom_output_counts: [u64; 10],
+    /// Block height of the first confirmed mixing transaction observed.
+    pub first_mix_height: Option<u32>,
+    /// Block height of the most recent confirmed mixing transaction observed.
+    pub last_mix_height: Option<u32>,
+}
+
+impl MixingSummary {
+    /// Live mixed supply share of `total_issued_atoms` (`0.0..=100.0`).
+    #[inline]
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn mixed_percent(&self, total_issued_atoms: u64) -> f64 {
+        if total_issued_atoms == 0 {
+            0.0
+        } else {
+            ((self.anonymity_set_atoms as f64 / total_issued_atoms as f64) * 100.0)
+                .clamp(0.0, 100.0)
+        }
+    }
+
+    /// Combined cumulative CoinShuffle++ and mixed-split transaction count.
+    #[inline]
+    #[must_use]
+    pub const fn total_all_mix_txs(&self) -> u64 {
+        self.total_mix_txs
+            .saturating_add(self.total_mixed_split_txs)
+    }
+
+    /// Combined cumulative CoinShuffle++ and mixed-split output volume in atoms.
+    #[inline]
+    #[must_use]
+    pub const fn total_all_volume_atoms(&self) -> u64 {
+        self.total_mix_volume_atoms
+            .saturating_add(self.total_split_volume_atoms)
+    }
+}
+
+/// Per-tree mixing mutations recorded for rollback and parent regular-tree disapproval.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MixTreeUndo {
+    /// Mixed UTXOs created by this tree: `(txid, vout, value_atoms, flags)`.
+    pub created_mixed: Vec<([u8; 32], u32, u64, u8)>,
+    /// Mixed UTXOs spent by this tree: `(txid, vout, value_atoms, orig_height, flags)`.
+    pub spent_mixed: Vec<([u8; 32], u32, u64, u32, u8)>,
+    /// Mixing events added by this tree: `(tx_index, kind, denom_atoms, mix_count)`.
+    pub mix_events: Vec<(u32, MixTxKind, u64, u32)>,
+}
+
+/// Rolling per-block mixing undo record stored in `mix_undo`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockMixUndo {
+    /// UTC day bucket (`header.timestamp / 86_400`).
+    pub day: u32,
+    /// Whether this block incremented `mix_daily[day].block_count`.
+    pub had_daily_entry: bool,
+    /// Regular-tree mixing undo mutations (cleared if disapproved by next block).
+    pub regular_undo: MixTreeUndo,
+    /// Stake-tree mixing undo mutations.
+    pub stake_undo: MixTreeUndo,
+}
+
 /// Persisted P2P node record stored in `crawler.redb`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrawledNode {
@@ -1023,5 +1378,109 @@ mod tests {
                 script.len()
             );
         }
+    }
+
+    fn dummy_tx(num_inputs: usize, out_values: &[i64]) -> MsgTx {
+        use dcroxide_chainhash::Hash;
+        use dcroxide_wire::{
+            NULL_BLOCK_HEIGHT, NULL_BLOCK_INDEX, OutPoint, TX_TREE_REGULAR, TxIn, TxOut,
+            TxSerializeType,
+        };
+        MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: (0..num_inputs)
+                .map(|i| TxIn {
+                    previous_out_point: OutPoint {
+                        hash: Hash([i as u8 + 1; 32]),
+                        index: 0,
+                        tree: TX_TREE_REGULAR,
+                    },
+                    sequence: u32::MAX,
+                    value_in: 1_0000_0000,
+                    block_height: NULL_BLOCK_HEIGHT,
+                    block_index: NULL_BLOCK_INDEX,
+                    signature_script: Vec::new(),
+                })
+                .collect(),
+            tx_out: out_values
+                .iter()
+                .map(|&value| TxOut {
+                    value,
+                    version: 0,
+                    pk_script: Vec::new(),
+                })
+                .collect(),
+            lock_time: 0,
+            expiry: 0,
+        }
+    }
+
+    #[test]
+    fn cspp_denom_index_and_mix_classification_match_dcrdata_rules() {
+        for (i, &denom) in CSPP_DENOMINATIONS.iter().enumerate() {
+            assert_eq!(cspp_denom_index(denom), Some(i));
+            assert_eq!(denom, 1u64 << CSPP_DENOM_EXPONENTS[i]);
+        }
+        assert_eq!(cspp_denom_index(0), None);
+        assert_eq!(cspp_denom_index(1 << 16), None);
+        assert_eq!(cspp_denom_index(1 << 19), None);
+        assert_eq!(cspp_denom_index(1 << 35), None);
+        assert_eq!(cspp_denom_index(1 << 38), None);
+        assert_eq!(cspp_denom_index((1 << 30) + 1), None);
+
+        // Standard CoinShuffle++ mix: 3 inputs, 3 x 2^30 + 2 change (3 >= 5/2).
+        let d30 = (1u64 << 30) as i64;
+        let d28 = (1u64 << 28) as i64;
+        let tx = dummy_tx(3, &[d30, d30, d30, 123_456, 789_012]);
+        assert_eq!(
+            is_mix_tx(&tx),
+            Some(MixTxInfo {
+                kind: MixTxKind::CoinShuffle,
+                denom_atoms: 1u64 << 30,
+                mix_count: 3,
+            })
+        );
+
+        // Largest denomination with >= 3 outputs wins when >= half of outputs.
+        let tx_multi = dummy_tx(4, &[d30, d30, d30, d30, d28, d28, d28]);
+        assert_eq!(
+            is_mix_tx(&tx_multi),
+            Some(MixTxInfo {
+                kind: MixTxKind::CoinShuffle,
+                denom_atoms: 1u64 << 30,
+                mix_count: 4,
+            })
+        );
+
+        // Rejected: fewer than 3 inputs, or mix_count < out_len / 2.
+        assert_eq!(is_mix_tx(&dummy_tx(2, &[d30, d30, d30])), None);
+        assert_eq!(
+            is_mix_tx(&dummy_tx(3, &[d30, d30, d30, 1, 2, 3, 4, 5])),
+            None
+        );
+
+        // Mixed ticket split (exact decred/dcrdata cspp_test.go ticket price + 2,980 fee).
+        let ticket_price = 139_0927_4457i64;
+        let split_amt = ticket_price + SOLO_TICKET_MIX_FEE;
+        assert_eq!(split_amt, 139_0927_7437);
+        let split_tx = dummy_tx(3, &[split_amt, split_amt, split_amt, 1000, 2000, 3000]);
+        assert_eq!(
+            classify_mix_tx(&split_tx, ticket_price),
+            Some(MixTxInfo {
+                kind: MixTxKind::MixedSplit,
+                denom_atoms: split_amt as u64,
+                mix_count: 3,
+            })
+        );
+        // Rejected when fewer than 3 other outputs or non-positive ticket price.
+        assert_eq!(
+            is_mixed_split_tx(
+                &dummy_tx(3, &[split_amt, split_amt, split_amt, 1000, 2000]),
+                ticket_price
+            ),
+            None
+        );
+        assert_eq!(is_mixed_split_tx(&split_tx, 0), None);
     }
 }

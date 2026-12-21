@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use dcrdata_db::{ChainStore, DcrNetwork, TxKind, classify_standalone_tx};
+use dcrdata_db::{
+    ChainStore, DcrNetwork, MixTxInfo, TxKind, classify_mix_tx, classify_standalone_tx,
+};
 use dcroxide_chainhash::Hash;
 use dcroxide_txscript::{Engine, ScriptFlags, is_unspendable};
 use dcroxide_wire::MsgTx;
@@ -400,6 +402,8 @@ pub struct MempoolEntry {
     pub fee_atoms: u64,
     /// Unix timestamp (seconds) when first observed.
     pub first_seen: u64,
+    /// Detected StakeShuffle mixing metadata if this is a CoinShuffle++ or mixed split tx.
+    pub mix_info: Option<MixTxInfo>,
 }
 
 impl MempoolEntry {
@@ -413,6 +417,10 @@ impl MempoolEntry {
             total_out_atoms: self.total_out_atoms,
             fee_atoms: self.fee_atoms,
             first_seen: self.first_seen,
+            mix_kind: self.mix_info.map(|m| m.kind.api_name()),
+            mix_kind_label: self.mix_info.map(|m| m.kind.label()),
+            mix_denom_atoms: self.mix_info.map(|m| m.denom_atoms),
+            mix_count: self.mix_info.map(|m| m.mix_count),
         }
     }
 }
@@ -434,6 +442,18 @@ pub struct MempoolSummary {
     pub fee_atoms: u64,
     /// Unix timestamp first observed.
     pub first_seen: u64,
+    /// Optional mixing subtype identifier (`coinshuffle` or `mixed_split`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mix_kind: Option<&'static str>,
+    /// Optional mixing subtype label (`CoinShuffle++` or `Mixed Split`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mix_kind_label: Option<&'static str>,
+    /// Optional mixed output denomination in atoms.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mix_denom_atoms: Option<u64>,
+    /// Optional number of outputs matching `mix_denom_atoms`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mix_count: Option<u32>,
 }
 
 /// Point-in-time snapshot of the live mempool.
@@ -451,6 +471,10 @@ pub struct MempoolSnapshot {
     pub ticket_count: usize,
     /// Unconfirmed ticket revocations (`SSRtx`).
     pub revocation_count: usize,
+    /// Unconfirmed StakeShuffle mixing transactions (`CoinShuffle++` + `MixedSplit`).
+    pub mix_tx_count: usize,
+    /// Aggregate mixed output volume across unconfirmed StakeShuffle transactions (atoms).
+    pub mix_volume_atoms: u64,
     /// Most recent transactions sorted newest-first.
     pub txs: Vec<MempoolSummary>,
 }
@@ -666,6 +690,13 @@ impl Mempool {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
 
+        let mix_info = (validated.tx_kind == TxKind::Regular)
+            .then(|| {
+                let sbits = store.chain_summary().map_or(0, |s| s.current_sbits as i64);
+                classify_mix_tx(&tx, sbits)
+            })
+            .flatten();
+
         let entry = Arc::new(MempoolEntry {
             txid: validated.txid,
             tx,
@@ -675,6 +706,7 @@ impl Mempool {
             total_out_atoms: validated.total_out_atoms,
             fee_atoms: validated.fee_atoms,
             first_seen,
+            mix_info,
         });
 
         let mut guard = self
@@ -932,6 +964,13 @@ impl Mempool {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
 
+        let mix_info = (tx_kind == TxKind::Regular)
+            .then(|| {
+                let sbits = store.chain_summary().map_or(0, |s| s.current_sbits as i64);
+                classify_mix_tx(&tx, sbits)
+            })
+            .flatten();
+
         let entry = Arc::new(MempoolEntry {
             txid,
             tx,
@@ -941,6 +980,7 @@ impl Mempool {
             total_out_atoms,
             fee_atoms,
             first_seen,
+            mix_info,
         });
 
         let Ok(mut guard) = self.inner.write() else {
@@ -1072,6 +1112,8 @@ impl Mempool {
         let mut vote_count = 0usize;
         let mut ticket_count = 0usize;
         let mut revocation_count = 0usize;
+        let mut mix_tx_count = 0usize;
+        let mut mix_volume_atoms = 0u64;
 
         let mut entries: Vec<&Arc<MempoolEntry>> = guard.entries.values().collect();
         entries.sort_by(|a, b| b.first_seen.cmp(&a.first_seen).then(a.txid.cmp(&b.txid)));
@@ -1086,15 +1128,11 @@ impl Mempool {
                 TxKind::Revocation => revocation_count += 1,
                 _ => {}
             }
-            txs.push(MempoolSummary {
-                txid: e.txid.to_string(),
-                tx_kind: e.tx_kind.api_name(),
-                tx_kind_label: e.tx_kind.label(),
-                size: e.size,
-                total_out_atoms: e.total_out_atoms,
-                fee_atoms: e.fee_atoms,
-                first_seen: e.first_seen,
-            });
+            if let Some(m) = e.mix_info {
+                mix_tx_count += 1;
+                mix_volume_atoms = mix_volume_atoms.saturating_add(m.mixed_volume_atoms());
+            }
+            txs.push(e.summary());
         }
 
         MempoolSnapshot {
@@ -1104,6 +1142,8 @@ impl Mempool {
             vote_count,
             ticket_count,
             revocation_count,
+            mix_tx_count,
+            mix_volume_atoms,
             txs,
         }
     }

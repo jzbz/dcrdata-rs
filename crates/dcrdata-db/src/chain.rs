@@ -17,8 +17,10 @@ use crate::error::{DbError, Result};
 use crate::network::DcrNetwork;
 use crate::types::{
     AddrKey, AddrTotals, AddrUndoDelta, AgendaChoiceTally, AgendaSummary, BlockHeaderInfo,
-    BlockMeta, BlockUndo, ChainSummary, DailyStats, HeaderMeta, PowEra, ResolvedAddrUtxo,
-    TreasuryEvent, TreasuryEventKind, TreeUndo, TxKind, TxLoc, UtxoEntry, classify_tx,
+    BlockMeta, BlockMixUndo, BlockUndo, ChainSummary, DailyMixStats, DailyStats, HeaderMeta,
+    MIX_UTXO_FLAG_STAKE_TREE, MIX_UTXO_FLAG_TICKET, MixEvent, MixTreeUndo, MixTxKind,
+    MixingSummary, PowEra, ResolvedAddrUtxo, ScriptKind, TreasuryEvent, TreasuryEventKind,
+    TreeUndo, TxKind, TxLoc, UtxoEntry, classify_mix_tx, classify_tx, cspp_denom_index,
 };
 
 /// Maximum possible Decred supply in atoms (21,000,000 DCR).
@@ -191,6 +193,8 @@ const SCHEMA_VERSION: u32 = 1;
 const META_KEY_SCHEMA: &str = "schema_version";
 const META_KEY_NETWORK: &str = "network";
 const META_KEY_SUMMARY: &str = "chain_summary";
+const META_KEY_MIXING_SUMMARY: &str = "mixing_summary";
+const META_KEY_MIXING_BACKFILLED: &str = "mixing_backfilled_height";
 
 // ── redb table definitions ───────────────────────────────────────────────────
 
@@ -219,6 +223,15 @@ const UNDO_LOG: TableDefinition<u32, &[u8]> = TableDefinition::new("undo_log");
 const BLOCK_TXIDS: TableDefinition<u32, &[u8]> = TableDefinition::new("block_txids");
 /// Additive per-height 6-byte consensus lottery `final_state` table.
 const BLOCK_FINAL_STATE: TableDefinition<u32, &[u8]> = TableDefinition::new("block_final_state");
+/// Additive active unspent mixed UTXOs: `(txid, vout) -> (value_atoms, created_height, flags)`.
+const MIXED_UTXOS: TableDefinition<OutPointKey<'_>, (u64, u32, u8)> =
+    TableDefinition::new("mixed_utxos");
+/// Additive StakeShuffle mixing transaction events: `(height, reg_tx_index) -> MixEvent`.
+const MIX_EVENTS: TableDefinition<(u32, u32), &[u8]> = TableDefinition::new("mix_events");
+/// Additive per-UTC-day StakeShuffle mixing statistics: `utc_day -> DailyMixStats`.
+const MIX_DAILY: TableDefinition<u32, &[u8]> = TableDefinition::new("mix_daily");
+/// Additive rolling per-height mixing undo records: `height -> BlockMixUndo`.
+const MIX_UNDO: TableDefinition<u32, &[u8]> = TableDefinition::new("mix_undo");
 
 fn pack_block_txids(reg: &[[u8; 32]], stk: &[[u8; 32]]) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + (reg.len() + stk.len()) * 32);
@@ -459,6 +472,10 @@ impl ChainStore {
             let _ = txn.open_table(UNDO_LOG)?;
             let _ = txn.open_table(BLOCK_TXIDS)?;
             let _ = txn.open_table(BLOCK_FINAL_STATE)?;
+            let _ = txn.open_table(MIXED_UTXOS)?;
+            let _ = txn.open_table(MIX_EVENTS)?;
+            let _ = txn.open_table(MIX_DAILY)?;
+            let _ = txn.open_table(MIX_UNDO)?;
 
             let existing_ver = meta
                 .get(META_KEY_SCHEMA)?
@@ -796,12 +813,28 @@ impl ChainStore {
                 let mut undo_tbl = txn.open_table(UNDO_LOG)?;
                 let mut block_txids_tbl = txn.open_table(BLOCK_TXIDS)?;
                 let mut block_final_state_tbl = txn.open_table(BLOCK_FINAL_STATE)?;
+                let mut mixed_utxos_tbl = txn.open_table(MIXED_UTXOS)?;
+                let mut mix_events_tbl = txn.open_table(MIX_EVENTS)?;
+                let mut mix_daily_tbl = txn.open_table(MIX_DAILY)?;
+                let mut mix_undo_tbl = txn.open_table(MIX_UNDO)?;
 
                 let mut summary: ChainSummary = meta_tbl
                     .get(META_KEY_SUMMARY)?
                     .map(|v| decode(v.value()))
                     .transpose()?
                     .unwrap_or_default();
+                let mut mixing_summary: MixingSummary = meta_tbl
+                    .get(META_KEY_MIXING_SUMMARY)?
+                    .map(|v| decode(v.value()))
+                    .transpose()?
+                    .unwrap_or_default();
+                let mixing_backfilled_height: Option<u32> = meta_tbl
+                    .get(META_KEY_MIXING_BACKFILLED)?
+                    .map(|v| decode(v.value()))
+                    .transpose()?;
+                let mixing_enabled = mixing_backfilled_height == summary.indexed_height;
+                let has_db_mixed_utxos = mixing_enabled && mixing_summary.mixed_utxo_count > 0;
+                let mut any_disapproved = false;
 
                 let mut overlay = BatchOverlay::default();
 
@@ -856,6 +889,9 @@ impl ChainStore {
                 external_outpoints.sort_unstable();
                 external_outpoints.dedup();
                 overlay.prefetch_utxos(&utxos_tbl, &external_outpoints)?;
+                if has_db_mixed_utxos {
+                    overlay.prefetch_mixed_utxos(&mixed_utxos_tbl, &external_outpoints)?;
+                }
 
                 for (pb, blob_ptr) in blocks.iter().zip(blob_ptrs) {
                     let height = &pb.height;
@@ -885,6 +921,7 @@ impl ChainStore {
                     //    (`vote_bits & 1 == 0`), reverse `height - 1`'s regular tree effects
                     //    while leaving `height - 1`'s stake tree intact.
                     if disapproved_parent {
+                        any_disapproved = true;
                         let parent_h = *height - 1;
                         let parent_undo_opt = overlay
                             .undo_log
@@ -936,6 +973,55 @@ impl ChainStore {
                             overlay.undo_log.insert_any(parent_h, parent_undo);
                         }
 
+                        if mixing_enabled {
+                            let parent_mix_undo_opt = overlay
+                                .mix_undo
+                                .get(parent_h, |h| {
+                                    mix_undo_tbl.get(h)?.map(|v| decode(v.value())).transpose()
+                                })?
+                                .cloned();
+                            if let Some(mut parent_mix_undo) = parent_mix_undo_opt {
+                                let reg_mix_undo =
+                                    std::mem::take(&mut parent_mix_undo.regular_undo);
+                                undo_mix_tree_changes(
+                                    parent_h,
+                                    &reg_mix_undo,
+                                    true,
+                                    &mut overlay,
+                                    &mut mixing_summary,
+                                );
+
+                                let parent_mix_daily_opt = overlay
+                                    .mix_daily
+                                    .get(parent_mix_undo.day, |d| {
+                                        mix_daily_tbl.get(d)?.map(|v| decode(v.value())).transpose()
+                                    })?
+                                    .copied();
+                                if let Some(mut pmd) = parent_mix_daily_opt {
+                                    for &(_, kind, denom, cnt) in &reg_mix_undo.mix_events {
+                                        apply_daily_mix_event_remove(&mut pmd, kind, denom, cnt);
+                                    }
+                                    if mixing_summary.total_all_mix_txs() == 0
+                                        && parent_mix_undo.had_daily_entry
+                                    {
+                                        pmd.block_count = pmd.block_count.saturating_sub(1);
+                                        parent_mix_undo.had_daily_entry = false;
+                                    }
+                                    if pmd.block_count == 0 {
+                                        overlay.mix_daily.remove_blind(parent_mix_undo.day);
+                                    } else {
+                                        pmd.end_anonymity_set_atoms =
+                                            mixing_summary.anonymity_set_atoms;
+                                        pmd.end_mixed_ticket_atoms =
+                                            mixing_summary.mixed_ticket_atoms;
+                                        pmd.end_total_issued_atoms = summary.total_issued_atoms;
+                                        overlay.mix_daily.insert_any(parent_mix_undo.day, pmd);
+                                    }
+                                }
+                                overlay.mix_undo.insert_any(parent_h, parent_mix_undo);
+                            }
+                        }
+
                         let parent_meta_opt = overlay
                             .blocks
                             .get(parent_h, |h| {
@@ -971,20 +1057,29 @@ impl ChainStore {
                         self.network,
                         preseeded_sbss,
                         &utxos_tbl,
+                        &mixed_utxos_tbl,
+                        mixing_enabled.then_some((&mut mixing_summary, has_db_mixed_utxos)),
                         &mut overlay,
                     )?;
 
-                    let (regular_undo, regular_out_atoms, regular_fees_atoms, pow_subsidy_atoms) =
-                        connect_regular_tree(
-                            *height,
-                            block,
-                            reg_txids,
-                            treasury_active,
-                            self.network,
-                            preseeded_sbss,
-                            &utxos_tbl,
-                            &mut overlay,
-                        )?;
+                    let (
+                        regular_undo,
+                        regular_mix_undo,
+                        regular_out_atoms,
+                        regular_fees_atoms,
+                        pow_subsidy_atoms,
+                    ) = connect_regular_tree(
+                        *height,
+                        block,
+                        reg_txids,
+                        treasury_active,
+                        self.network,
+                        preseeded_sbss,
+                        &utxos_tbl,
+                        &mixed_utxos_tbl,
+                        mixing_enabled.then_some((&mut mixing_summary, has_db_mixed_utxos)),
+                        &mut overlay,
+                    )?;
 
                     let total_out_atoms =
                         regular_out_atoms.saturating_add(stake_res.total_out_atoms);
@@ -1136,6 +1231,38 @@ impl ChainStore {
                     summary.treasury_tspend_count = summary
                         .treasury_tspend_count
                         .saturating_add(stake_res.tspend_count);
+
+                    // 7. Update daily StakeShuffle mixing stats and rolling mixing undo log.
+                    if mixing_enabled {
+                        let has_mixing = mixing_summary.total_all_mix_txs() > 0;
+                        if has_mixing {
+                            let mut mix_daily: DailyMixStats = overlay
+                                .mix_daily
+                                .get(day, |d| {
+                                    mix_daily_tbl.get(d)?.map(|v| decode(v.value())).transpose()
+                                })?
+                                .copied()
+                                .unwrap_or_default();
+                            mix_daily.block_count = mix_daily.block_count.saturating_add(1);
+                            for &(_, kind, denom, cnt) in &regular_mix_undo.mix_events {
+                                apply_daily_mix_event_add(&mut mix_daily, kind, denom, cnt);
+                            }
+                            mix_daily.end_anonymity_set_atoms = mixing_summary.anonymity_set_atoms;
+                            mix_daily.end_mixed_ticket_atoms = mixing_summary.mixed_ticket_atoms;
+                            mix_daily.end_total_issued_atoms = summary.total_issued_atoms;
+                            overlay.mix_daily.insert_any(day, mix_daily);
+                        }
+                        let block_mix_undo = BlockMixUndo {
+                            day,
+                            had_daily_entry: has_mixing,
+                            regular_undo: regular_mix_undo,
+                            stake_undo: stake_res.mix_undo,
+                        };
+                        overlay.mix_undo.insert_fresh(*height, block_mix_undo);
+                        if let Some(prune_h) = height.checked_sub(MAX_UNDO_DEPTH) {
+                            overlay.mix_undo.remove_blind(prune_h);
+                        }
+                    }
                 }
 
                 overlay.flush(
@@ -1153,8 +1280,22 @@ impl ChainStore {
                     &mut undo_tbl,
                     &mut block_txids_tbl,
                     &mut block_final_state_tbl,
+                    &mut mixed_utxos_tbl,
+                    &mut mix_events_tbl,
+                    &mut mix_daily_tbl,
+                    &mut mix_undo_tbl,
                 )?;
                 meta_tbl.insert(META_KEY_SUMMARY, encode(&summary)?.as_slice())?;
+                if mixing_enabled {
+                    if any_disapproved {
+                        refresh_mix_height_bounds(&mut mixing_summary, &mix_events_tbl)?;
+                    }
+                    meta_tbl
+                        .insert(META_KEY_MIXING_SUMMARY, encode(&mixing_summary)?.as_slice())?;
+                    if let Some(tip_h) = summary.indexed_height {
+                        meta_tbl.insert(META_KEY_MIXING_BACKFILLED, encode(&tip_h)?.as_slice())?;
+                    }
+                }
                 let confirmed_txids = if collect_txids {
                     blocks
                         .iter()
@@ -1201,12 +1342,25 @@ impl ChainStore {
             let mut undo_tbl = txn.open_table(UNDO_LOG)?;
             let mut block_txids_tbl = txn.open_table(BLOCK_TXIDS)?;
             let mut block_final_state_tbl = txn.open_table(BLOCK_FINAL_STATE)?;
+            let mut mixed_utxos_tbl = txn.open_table(MIXED_UTXOS)?;
+            let mut mix_events_tbl = txn.open_table(MIX_EVENTS)?;
+            let mut mix_daily_tbl = txn.open_table(MIX_DAILY)?;
+            let mut mix_undo_tbl = txn.open_table(MIX_UNDO)?;
 
             let mut summary: ChainSummary = meta_tbl
                 .get(META_KEY_SUMMARY)?
                 .map(|v| decode(v.value()))
                 .transpose()?
                 .unwrap_or_default();
+            let mut mixing_summary: MixingSummary = meta_tbl
+                .get(META_KEY_MIXING_SUMMARY)?
+                .map(|v| decode(v.value()))
+                .transpose()?
+                .unwrap_or_default();
+            let mixing_backfilled_height: Option<u32> = meta_tbl
+                .get(META_KEY_MIXING_BACKFILLED)?
+                .map(|v| decode(v.value()))
+                .transpose()?;
 
             let Some(current_tip) = summary.indexed_height else {
                 return Ok(summary);
@@ -1214,6 +1368,7 @@ impl ChainStore {
             if target_height >= current_tip {
                 return Ok(summary);
             }
+            let mixing_enabled = mixing_backfilled_height == Some(current_tip);
 
             let mut overlay = BatchOverlay::default();
             let mut legacy_sbss_addrs: HashSet<AddrKey> = HashSet::new();
@@ -1258,6 +1413,47 @@ impl ChainStore {
                 // Reverse regular tree first, then stake tree second (inverse of connect order).
                 undo_tree_changes(h, &undo.regular_undo, false, &tx_loc_tbl, &mut overlay)?;
                 undo_tree_changes(h, &undo.stake_undo, false, &tx_loc_tbl, &mut overlay)?;
+
+                // Reverse StakeShuffle mixing state (regular tree first, then stake tree).
+                if mixing_enabled
+                    && let Some(mix_undo) = overlay.mix_undo.remove_returning(h, |k| {
+                        mix_undo_tbl.get(k)?.map(|v| decode(v.value())).transpose()
+                    })?
+                {
+                    undo_mix_tree_changes(
+                        h,
+                        &mix_undo.regular_undo,
+                        false,
+                        &mut overlay,
+                        &mut mixing_summary,
+                    );
+                    undo_mix_tree_changes(
+                        h,
+                        &mix_undo.stake_undo,
+                        false,
+                        &mut overlay,
+                        &mut mixing_summary,
+                    );
+                    if mix_undo.had_daily_entry {
+                        let existing_mix_day = overlay
+                            .mix_daily
+                            .get(mix_undo.day, |d| {
+                                mix_daily_tbl.get(d)?.map(|v| decode(v.value())).transpose()
+                            })?
+                            .copied();
+                        if let Some(mut md) = existing_mix_day {
+                            md.block_count = md.block_count.saturating_sub(1);
+                            for &(_, kind, denom, cnt) in &mix_undo.regular_undo.mix_events {
+                                apply_daily_mix_event_remove(&mut md, kind, denom, cnt);
+                            }
+                            if md.block_count == 0 {
+                                overlay.mix_daily.remove_blind(mix_undo.day);
+                            } else {
+                                overlay.mix_daily.insert_any(mix_undo.day, md);
+                            }
+                        }
+                    }
+                }
 
                 // Reverse vote tallies.
                 for &(ver, bits) in &undo.votes_cast {
@@ -1373,17 +1569,24 @@ impl ChainStore {
                             .iter()
                             .map(|tx| *tx.tx_hash().as_bytes())
                             .collect();
-                        let (restored_reg_undo, _, restored_fees, restored_pow) =
-                            connect_regular_tree(
-                                parent_h,
-                                &parent_block,
-                                &reg_txids,
-                                parent_treasury,
-                                self.network,
-                                None,
-                                &utxos_tbl,
-                                &mut overlay,
-                            )?;
+                        let (
+                            restored_reg_undo,
+                            restored_reg_mix_undo,
+                            _,
+                            restored_fees,
+                            restored_pow,
+                        ) = connect_regular_tree(
+                            parent_h,
+                            &parent_block,
+                            &reg_txids,
+                            parent_treasury,
+                            self.network,
+                            None,
+                            &utxos_tbl,
+                            &mixed_utxos_tbl,
+                            mixing_enabled.then_some((&mut mixing_summary, true)),
+                            &mut overlay,
+                        )?;
                         parent_meta.regular_disapproved = false;
                         let parent_day = parent_meta.time / 86_400;
                         overlay.blocks.insert_any(parent_h, parent_meta);
@@ -1423,6 +1626,45 @@ impl ChainStore {
                             parent_undo.regular_undo = restored_reg_undo;
                             overlay.undo_log.insert_any(parent_h, parent_undo);
                         }
+
+                        if mixing_enabled {
+                            let parent_mix_undo_opt = overlay
+                                .mix_undo
+                                .get(parent_h, |k| {
+                                    mix_undo_tbl.get(k)?.map(|v| decode(v.value())).transpose()
+                                })?
+                                .cloned();
+                            if let Some(mut parent_mix_undo) = parent_mix_undo_opt {
+                                let has_mixing = mixing_summary.total_all_mix_txs() > 0;
+                                if has_mixing {
+                                    let mut pmd: DailyMixStats = overlay
+                                        .mix_daily
+                                        .get(parent_day, |d| {
+                                            mix_daily_tbl
+                                                .get(d)?
+                                                .map(|v| decode(v.value()))
+                                                .transpose()
+                                        })?
+                                        .copied()
+                                        .unwrap_or_default();
+                                    if !parent_mix_undo.had_daily_entry {
+                                        pmd.block_count = pmd.block_count.saturating_add(1);
+                                        parent_mix_undo.had_daily_entry = true;
+                                    }
+                                    for &(_, kind, denom, cnt) in &restored_reg_mix_undo.mix_events
+                                    {
+                                        apply_daily_mix_event_add(&mut pmd, kind, denom, cnt);
+                                    }
+                                    pmd.end_anonymity_set_atoms =
+                                        mixing_summary.anonymity_set_atoms;
+                                    pmd.end_mixed_ticket_atoms = mixing_summary.mixed_ticket_atoms;
+                                    pmd.end_total_issued_atoms = summary.total_issued_atoms;
+                                    overlay.mix_daily.insert_any(parent_day, pmd);
+                                }
+                                parent_mix_undo.regular_undo = restored_reg_mix_undo;
+                                overlay.mix_undo.insert_any(parent_h, parent_mix_undo);
+                            }
+                        }
                     }
                 }
             }
@@ -1453,6 +1695,10 @@ impl ChainStore {
                 &mut undo_tbl,
                 &mut block_txids_tbl,
                 &mut block_final_state_tbl,
+                &mut mixed_utxos_tbl,
+                &mut mix_events_tbl,
+                &mut mix_daily_tbl,
+                &mut mix_undo_tbl,
             )?;
 
             for ak in legacy_sbss_addrs {
@@ -1505,6 +1751,27 @@ impl ChainStore {
             summary.current_pool_size = new_tip_meta.pool_size;
             summary.current_stake_version = new_tip_meta.stake_version;
             meta_tbl.insert(META_KEY_SUMMARY, encode(&summary)?.as_slice())?;
+            if mixing_enabled {
+                refresh_mix_height_bounds(&mut mixing_summary, &mix_events_tbl)?;
+                let tip_day = new_tip_meta.time / 86_400;
+                let tip_mix_day_opt = mix_daily_tbl
+                    .get(tip_day)?
+                    .map(|v| decode::<DailyMixStats>(v.value()))
+                    .transpose()?;
+                if let Some(mut tip_mix_day) = tip_mix_day_opt {
+                    tip_mix_day.end_anonymity_set_atoms = mixing_summary.anonymity_set_atoms;
+                    tip_mix_day.end_mixed_ticket_atoms = mixing_summary.mixed_ticket_atoms;
+                    tip_mix_day.end_total_issued_atoms = summary.total_issued_atoms;
+                    mix_daily_tbl.insert(tip_day, encode(&tip_mix_day)?.as_slice())?;
+                }
+                meta_tbl.insert(META_KEY_MIXING_SUMMARY, encode(&mixing_summary)?.as_slice())?;
+                meta_tbl.insert(
+                    META_KEY_MIXING_BACKFILLED,
+                    encode(&target_height)?.as_slice(),
+                )?;
+            } else if mixing_backfilled_height.is_some_and(|bh| bh > target_height) {
+                meta_tbl.remove(META_KEY_MIXING_BACKFILLED)?;
+            }
             summary
         };
         txn.commit()?;
@@ -2382,6 +2649,381 @@ impl ChainStore {
         Ok(out)
     }
 
+    // ── StakeShuffle / CoinShuffle++ mixing queries & backfill ───────────────
+
+    /// Returns the current [`MixingSummary`] (or default zeros if mixing has not been indexed yet).
+    pub fn mixing_summary(&self) -> Result<MixingSummary> {
+        let txn = self.db.begin_read()?;
+        let meta = txn.open_table(META)?;
+        match meta.get(META_KEY_MIXING_SUMMARY)? {
+            Some(v) => decode(v.value()),
+            None => Ok(MixingSummary::default()),
+        }
+    }
+
+    /// Returns the highest block height indexed into the StakeShuffle mixing tables, if any.
+    pub fn mixing_backfilled_height(&self) -> Result<Option<u32>> {
+        let txn = self.db.begin_read()?;
+        let meta = txn.open_table(META)?;
+        meta.get(META_KEY_MIXING_BACKFILLED)?
+            .map(|v| decode(v.value()))
+            .transpose()
+    }
+
+    /// Lists recent StakeShuffle mixing events (`CoinShuffle++` and `MixedSplit`) in reverse
+    /// chronological order.
+    pub fn list_mix_events(&self, limit: usize) -> Result<Vec<MixEvent>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(MIX_EVENTS)?;
+        let mut out = Vec::with_capacity(limit.min(256));
+        for item in table.iter()?.rev() {
+            let (_, v) = item?;
+            out.push(decode(v.value())?);
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns all daily mixing statistics `(utc_day, DailyMixStats)` sorted ascending by day.
+    pub fn list_daily_mix_stats(&self) -> Result<Vec<(u32, DailyMixStats)>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(MIX_DAILY)?;
+        let mut out = Vec::new();
+        for item in table.iter()? {
+            let (k, v) = item?;
+            out.push((k.value(), decode(v.value())?));
+        }
+        Ok(out)
+    }
+
+    /// Returns the most recent UTC day's mixing statistics `(utc_day, DailyMixStats)`, if any.
+    pub fn latest_daily_mix_stats(&self) -> Result<Option<(u32, DailyMixStats)>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(MIX_DAILY)?;
+        table
+            .last()?
+            .map(|(k, v)| Ok((k.value(), decode(v.value())?)))
+            .transpose()
+    }
+
+    /// Returns `true` if `(txid, vout)` is currently tracked as an active unspent mixed UTXO.
+    pub fn is_mixed_utxo(&self, txid: &Hash, vout: u32) -> Result<bool> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(MIXED_UTXOS)?;
+        Ok(table.get((txid.as_bytes().as_slice(), vout))?.is_some())
+    }
+
+    /// Populates the additive StakeShuffle mixing tables (`mixed_utxos`, `mix_events`,
+    /// `mix_daily`, `mix_undo`, and `meta["mixing_summary"]`) for an already-synced database
+    /// without requiring a re-sync. Returns the number of blocks scanned (`0` when already
+    /// up to date or empty).
+    pub fn backfill_mixing(&self) -> Result<u32> {
+        const CHUNK: u32 = 10_000;
+        type MixedOutPointRow = (([u8; 32], u32), (u64, u32, u8));
+
+        let tip_h = {
+            let txn = self.db.begin_read()?;
+            let meta = txn.open_table(META)?;
+            let summary: ChainSummary = meta
+                .get(META_KEY_SUMMARY)?
+                .map(|v| decode(v.value()))
+                .transpose()?
+                .unwrap_or_default();
+            let Some(tip_h) = summary.indexed_height else {
+                return Ok(0);
+            };
+            let backfilled: Option<u32> = meta
+                .get(META_KEY_MIXING_BACKFILLED)?
+                .map(|v| decode(v.value()))
+                .transpose()?;
+            if backfilled == Some(tip_h) {
+                return Ok(0);
+            }
+            tip_h
+        };
+
+        let started = std::time::Instant::now();
+        tracing::info!("backfilling StakeShuffle mixing index across blocks 0..={tip_h}...");
+
+        let mut active_mixed: HashMap<([u8; 32], u32), (u64, u32, u8)> = HashMap::new();
+        let mut mixing_summary = MixingSummary::default();
+        let mut mix_events: Vec<((u32, u32), MixEvent)> = Vec::new();
+        let mut mix_daily: BTreeMap<u32, DailyMixStats> = BTreeMap::new();
+        let mut recent_undos: Vec<(u32, BlockMixUndo)> =
+            Vec::with_capacity(MAX_UNDO_DEPTH as usize + 1);
+        let mut running_issued_atoms = 0u64;
+
+        let mut chunk_start = 0u32;
+        while chunk_start <= tip_h {
+            let chunk_end = chunk_start.saturating_add(CHUNK - 1).min(tip_h);
+            let txn = self.db.begin_read()?;
+            let blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
+            let tx_loc_tbl = txn.open_table(TX_LOC)?;
+
+            for item in blocks_tbl.range(chunk_start..=chunk_end)? {
+                let (h_guard, meta_guard) = item?;
+                let height = h_guard.value();
+                let meta: BlockMeta = decode(meta_guard.value())?;
+
+                let block_issued = (if meta.regular_disapproved {
+                    0
+                } else {
+                    meta.pow_subsidy_atoms
+                })
+                .saturating_add(meta.pos_subsidy_atoms)
+                .saturating_add(meta.treasury_subsidy_atoms);
+                running_issued_atoms = running_issued_atoms.saturating_add(block_issued);
+
+                let keep_undo = height.saturating_add(MAX_UNDO_DEPTH) > tip_h;
+                let mut stake_mix_undo = MixTreeUndo::default();
+                let mut reg_mix_undo = MixTreeUndo::default();
+                let mut block_mix_events: Vec<(u32, MixTxKind, u64, u32)> = Vec::new();
+
+                let needs_regular = !meta.regular_disapproved && meta.regular_tx_count > 1;
+                let needs_stake = !active_mixed.is_empty() && meta.stake_tx_count > 0;
+
+                if height > 0 && (needs_regular || needs_stake) {
+                    let block = self.blobs.read_block(meta.blob)?;
+                    let treasury_active = self.network.is_treasury_active(height);
+
+                    // 1. Stake tree (connected first in Decred consensus order).
+                    if needs_stake {
+                        for (stx_idx_usize, tx) in block.stransactions.iter().enumerate() {
+                            let tx_kind = classify_tx(tx, 1, stx_idx_usize as u32, treasury_active);
+                            if matches!(tx_kind, TxKind::TreasuryBase | TxKind::TreasurySpend) {
+                                continue;
+                            }
+                            let mut non_null_inputs = 0u32;
+                            let mut mixed_inputs = 0u32;
+                            for (vin_usize, inp) in tx.tx_in.iter().enumerate() {
+                                if tx_kind == TxKind::Vote && vin_usize == 0 {
+                                    continue;
+                                }
+                                non_null_inputs = non_null_inputs.saturating_add(1);
+                                let prev_txid = *inp.previous_out_point.hash.as_bytes();
+                                let prev_vout = inp.previous_out_point.index;
+                                if let Some((mval, morig_h, mflags)) =
+                                    active_mixed.remove(&(prev_txid, prev_vout))
+                                {
+                                    mixed_inputs = mixed_inputs.saturating_add(1);
+                                    apply_mix_utxo_remove(&mut mixing_summary, mval, mflags);
+                                    if keep_undo {
+                                        stake_mix_undo
+                                            .spent_mixed
+                                            .push((prev_txid, prev_vout, mval, morig_h, mflags));
+                                    }
+                                }
+                            }
+                            if matches!(tx_kind, TxKind::Ticket | TxKind::Vote | TxKind::Revocation)
+                                && non_null_inputs > 0
+                                && mixed_inputs == non_null_inputs
+                            {
+                                let txid_bytes = *tx.tx_hash().as_bytes();
+                                for (vout_usize, out) in tx.tx_out.iter().enumerate() {
+                                    if dcroxide_txscript::is_unspendable(out.value, &out.pk_script)
+                                    {
+                                        continue;
+                                    }
+                                    let Ok(val_atoms) = u64::try_from(out.value) else {
+                                        continue;
+                                    };
+                                    let is_ticket = tx_kind == TxKind::Ticket
+                                        && AddrKey::from_script(
+                                            out.version,
+                                            &out.pk_script,
+                                            self.network,
+                                        )
+                                        .0 == ScriptKind::TicketSubmission;
+                                    let flags = MIX_UTXO_FLAG_STAKE_TREE
+                                        | if is_ticket { MIX_UTXO_FLAG_TICKET } else { 0 };
+                                    let vout = vout_usize as u32;
+                                    active_mixed
+                                        .insert((txid_bytes, vout), (val_atoms, height, flags));
+                                    apply_mix_utxo_add(&mut mixing_summary, val_atoms, flags);
+                                    if keep_undo {
+                                        stake_mix_undo
+                                            .created_mixed
+                                            .push((txid_bytes, vout, val_atoms, flags));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Regular tree (connected second, skipped if disapproved).
+                    if needs_regular {
+                        for (tx_idx_usize, tx) in block.transactions.iter().enumerate().skip(1) {
+                            let tx_index = tx_idx_usize as u32;
+                            if !active_mixed.is_empty() {
+                                for inp in &tx.tx_in {
+                                    let prev_txid = *inp.previous_out_point.hash.as_bytes();
+                                    let prev_vout = inp.previous_out_point.index;
+                                    if let Some((mval, morig_h, mflags)) =
+                                        active_mixed.remove(&(prev_txid, prev_vout))
+                                    {
+                                        apply_mix_utxo_remove(&mut mixing_summary, mval, mflags);
+                                        if keep_undo {
+                                            reg_mix_undo.spent_mixed.push((
+                                                prev_txid, prev_vout, mval, morig_h, mflags,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(info) = classify_mix_tx(tx, block.header.sbits) {
+                                let txid_bytes = *tx.tx_hash().as_bytes();
+                                let mut total_out_atoms = 0u64;
+                                for (vout_usize, out) in tx.tx_out.iter().enumerate() {
+                                    let Ok(val_atoms) = u64::try_from(out.value) else {
+                                        continue;
+                                    };
+                                    total_out_atoms = total_out_atoms.saturating_add(val_atoms);
+                                    if val_atoms == info.denom_atoms
+                                        && !dcroxide_txscript::is_unspendable(
+                                            out.value,
+                                            &out.pk_script,
+                                        )
+                                    {
+                                        let vout = vout_usize as u32;
+                                        active_mixed
+                                            .insert((txid_bytes, vout), (val_atoms, height, 0u8));
+                                        apply_mix_utxo_add(&mut mixing_summary, val_atoms, 0u8);
+                                        if keep_undo {
+                                            reg_mix_undo
+                                                .created_mixed
+                                                .push((txid_bytes, vout, val_atoms, 0u8));
+                                        }
+                                    }
+                                }
+                                let fee_atoms = tx_loc_tbl
+                                    .get(txid_bytes.as_slice())?
+                                    .map(|v| decode::<TxLoc>(v.value()))
+                                    .transpose()?
+                                    .map_or(0, |l| l.fee_atoms);
+                                let ev = MixEvent {
+                                    height,
+                                    tx_index,
+                                    txid: txid_bytes,
+                                    time: block.header.timestamp,
+                                    kind: info.kind,
+                                    denom_atoms: info.denom_atoms,
+                                    mix_count: info.mix_count,
+                                    vin_count: tx.tx_in.len() as u32,
+                                    vout_count: tx.tx_out.len() as u32,
+                                    total_out_atoms,
+                                    fee_atoms,
+                                };
+                                mix_events.push(((height, tx_index), ev));
+                                apply_mix_event_add(
+                                    &mut mixing_summary,
+                                    height,
+                                    info.kind,
+                                    info.denom_atoms,
+                                    info.mix_count,
+                                );
+                                block_mix_events.push((
+                                    tx_index,
+                                    info.kind,
+                                    info.denom_atoms,
+                                    info.mix_count,
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                let day = meta.time / 86_400;
+                let has_mixing = mixing_summary.total_all_mix_txs() > 0;
+                if has_mixing {
+                    let daily = mix_daily.entry(day).or_default();
+                    daily.block_count = daily.block_count.saturating_add(1);
+                    for &(_, kind, denom, cnt) in &block_mix_events {
+                        apply_daily_mix_event_add(daily, kind, denom, cnt);
+                    }
+                    daily.end_anonymity_set_atoms = mixing_summary.anonymity_set_atoms;
+                    daily.end_mixed_ticket_atoms = mixing_summary.mixed_ticket_atoms;
+                    daily.end_total_issued_atoms = running_issued_atoms;
+                }
+                if keep_undo {
+                    reg_mix_undo.mix_events = block_mix_events;
+                    recent_undos.push((
+                        height,
+                        BlockMixUndo {
+                            day,
+                            had_daily_entry: has_mixing,
+                            regular_undo: reg_mix_undo,
+                            stake_undo: stake_mix_undo,
+                        },
+                    ));
+                }
+            }
+
+            if chunk_end < tip_h && (chunk_end + 1).is_multiple_of(100_000) {
+                tracing::info!(
+                    "StakeShuffle mixing backfill progress: {}/{tip_h} blocks ({} mixes, {} splits, {} mixed UTXOs)",
+                    chunk_end + 1,
+                    mixing_summary.total_mix_txs,
+                    mixing_summary.total_mixed_split_txs,
+                    mixing_summary.mixed_utxo_count,
+                );
+            }
+            if chunk_end == tip_h {
+                break;
+            }
+            chunk_start = chunk_end.saturating_add(1);
+        }
+
+        let mut sorted_mixed: Vec<MixedOutPointRow> = active_mixed.into_iter().collect();
+        sorted_mixed.sort_unstable_by_key(|&(k, _)| k);
+
+        let txn = self.db.begin_write()?;
+        {
+            let mut meta_tbl = txn.open_table(META)?;
+            let mut mixed_utxos_tbl = txn.open_table(MIXED_UTXOS)?;
+            let mut mix_events_tbl = txn.open_table(MIX_EVENTS)?;
+            let mut mix_daily_tbl = txn.open_table(MIX_DAILY)?;
+            let mut mix_undo_tbl = txn.open_table(MIX_UNDO)?;
+
+            while mixed_utxos_tbl.pop_first()?.is_some() {}
+            while mix_events_tbl.pop_first()?.is_some() {}
+            while mix_daily_tbl.pop_first()?.is_some() {}
+            while mix_undo_tbl.pop_first()?.is_some() {}
+
+            let mut scratch = Vec::with_capacity(256);
+            for ((txid, vout), val) in sorted_mixed {
+                mixed_utxos_tbl.insert((txid.as_slice(), vout), val)?;
+            }
+            for (key, ev) in mix_events {
+                mix_events_tbl.insert(key, encode_into(&ev, &mut scratch)?)?;
+            }
+            for (day, stats) in mix_daily {
+                mix_daily_tbl.insert(day, encode_into(&stats, &mut scratch)?)?;
+            }
+            for (h, undo) in recent_undos {
+                mix_undo_tbl.insert(h, encode_into(&undo, &mut scratch)?)?;
+            }
+            meta_tbl.insert(
+                META_KEY_MIXING_SUMMARY,
+                encode_into(&mixing_summary, &mut scratch)?,
+            )?;
+            meta_tbl.insert(META_KEY_MIXING_BACKFILLED, encode(&tip_h)?.as_slice())?;
+        }
+        txn.commit()?;
+
+        tracing::info!(
+            "StakeShuffle mixing backfill complete in {:.1}s across {} blocks: {} mixes, {} splits, {} mixed UTXOs ({} DCR anonymity set)",
+            started.elapsed().as_secs_f64(),
+            tip_h.saturating_add(1),
+            mixing_summary.total_mix_txs,
+            mixing_summary.total_mixed_split_txs,
+            mixing_summary.mixed_utxo_count,
+            mixing_summary.anonymity_set_atoms / 100_000_000,
+        );
+        Ok(tip_h.saturating_add(1))
+    }
+
     #[cfg(test)]
     pub(crate) fn debug_dump_all_tables(&self) -> Result<TableDumpMap> {
         let txn = self.db.begin_read()?;
@@ -2571,8 +3213,77 @@ impl ChainStore {
             }
             out.insert("block_final_state", rows);
         }
+        {
+            let tbl = txn.open_table(MIXED_UTXOS)?;
+            let mut rows = Vec::new();
+            for item in tbl.iter()? {
+                let (k, v) = item?;
+                let (txid, vout) = k.value();
+                let (val, h, flags) = v.value();
+                let mut kb = Vec::with_capacity(txid.len() + 4);
+                kb.extend_from_slice(txid);
+                kb.extend_from_slice(&vout.to_be_bytes());
+                let mut vb = Vec::with_capacity(13);
+                vb.extend_from_slice(&val.to_be_bytes());
+                vb.extend_from_slice(&h.to_be_bytes());
+                vb.push(flags);
+                rows.push((kb, vb));
+            }
+            out.insert("mixed_utxos", rows);
+        }
+        {
+            let tbl = txn.open_table(MIX_EVENTS)?;
+            let mut rows = Vec::new();
+            for item in tbl.iter()? {
+                let (k, v) = item?;
+                let (h, idx) = k.value();
+                let mut kb = Vec::with_capacity(8);
+                kb.extend_from_slice(&h.to_be_bytes());
+                kb.extend_from_slice(&idx.to_be_bytes());
+                rows.push((kb, v.value().to_vec()));
+            }
+            out.insert("mix_events", rows);
+        }
+        {
+            let tbl = txn.open_table(MIX_DAILY)?;
+            let mut rows = Vec::new();
+            for item in tbl.iter()? {
+                let (k, v) = item?;
+                rows.push((k.value().to_be_bytes().to_vec(), v.value().to_vec()));
+            }
+            out.insert("mix_daily", rows);
+        }
+        {
+            let tbl = txn.open_table(MIX_UNDO)?;
+            let mut rows = Vec::new();
+            for item in tbl.iter()? {
+                let (k, v) = item?;
+                rows.push((k.value().to_be_bytes().to_vec(), v.value().to_vec()));
+            }
+            out.insert("mix_undo", rows);
+        }
 
         Ok(out)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_clear_mixing_tables(&self) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut meta_tbl = txn.open_table(META)?;
+            let mut mixed_utxos_tbl = txn.open_table(MIXED_UTXOS)?;
+            let mut mix_events_tbl = txn.open_table(MIX_EVENTS)?;
+            let mut mix_daily_tbl = txn.open_table(MIX_DAILY)?;
+            let mut mix_undo_tbl = txn.open_table(MIX_UNDO)?;
+            meta_tbl.remove(META_KEY_MIXING_SUMMARY)?;
+            meta_tbl.remove(META_KEY_MIXING_BACKFILLED)?;
+            while mixed_utxos_tbl.pop_first()?.is_some() {}
+            while mix_events_tbl.pop_first()?.is_some() {}
+            while mix_daily_tbl.pop_first()?.is_some() {}
+            while mix_undo_tbl.pop_first()?.is_some() {}
+        }
+        txn.commit()?;
+        Ok(())
     }
 }
 
@@ -2799,6 +3510,10 @@ struct BatchOverlay {
     undo_log: StagedTable<u32, BlockUndo>,
     block_txids: StagedTable<u32, Vec<u8>>,
     block_final_state: StagedTable<u32, [u8; 6]>,
+    mixed_utxos: StagedTable<([u8; 32], u32), (u64, u32, u8)>,
+    mix_events: StagedTable<(u32, u32), MixEvent>,
+    mix_daily: StagedTable<u32, DailyMixStats>,
+    mix_undo: StagedTable<u32, BlockMixUndo>,
 }
 
 impl BatchOverlay {
@@ -2813,6 +3528,21 @@ impl BatchOverlay {
                 None => EntryState::Absent,
             };
             self.utxos.entries.insert(key, state);
+        }
+        Ok(())
+    }
+
+    fn prefetch_mixed_utxos(
+        &mut self,
+        mixed_utxos_tbl: &Table<OutPointKey<'_>, (u64, u32, u8)>,
+        sorted_keys: &[([u8; 32], u32)],
+    ) -> Result<()> {
+        for &key in sorted_keys {
+            let state = match mixed_utxos_tbl.get((key.0.as_slice(), key.1))? {
+                Some(raw) => EntryState::Clean(raw.value()),
+                None => EntryState::Absent,
+            };
+            self.mixed_utxos.entries.insert(key, state);
         }
         Ok(())
     }
@@ -2841,6 +3571,10 @@ impl BatchOverlay {
         undo_tbl: &mut Table<u32, &[u8]>,
         block_txids_tbl: &mut Table<u32, &[u8]>,
         block_final_state_tbl: &mut Table<u32, &[u8]>,
+        mixed_utxos_tbl: &mut Table<OutPointKey<'_>, (u64, u32, u8)>,
+        mix_events_tbl: &mut Table<(u32, u32), &[u8]>,
+        mix_daily_tbl: &mut Table<u32, &[u8]>,
+        mix_undo_tbl: &mut Table<u32, &[u8]>,
     ) -> Result<()> {
         let mut scratch = Vec::with_capacity(512);
         for (h, state) in self.blocks.entries {
@@ -3017,6 +3751,50 @@ impl BatchOverlay {
                 EntryState::Absent | EntryState::Clean(_) => {}
             }
         }
+        for ((txid, vout), state) in self.mixed_utxos.entries {
+            match state {
+                EntryState::FreshInsert(val) | EntryState::DirtyUpdate(val) => {
+                    mixed_utxos_tbl.insert((txid.as_slice(), vout), val)?;
+                }
+                EntryState::DirtyDelete => {
+                    mixed_utxos_tbl.remove((txid.as_slice(), vout))?;
+                }
+                EntryState::Absent | EntryState::Clean(_) => {}
+            }
+        }
+        for (key, state) in self.mix_events.entries {
+            match state {
+                EntryState::FreshInsert(ev) | EntryState::DirtyUpdate(ev) => {
+                    mix_events_tbl.insert(key, encode_into(&ev, &mut scratch)?)?;
+                }
+                EntryState::DirtyDelete => {
+                    mix_events_tbl.remove(key)?;
+                }
+                EntryState::Absent | EntryState::Clean(_) => {}
+            }
+        }
+        for (day, state) in self.mix_daily.entries {
+            match state {
+                EntryState::FreshInsert(daily) | EntryState::DirtyUpdate(daily) => {
+                    mix_daily_tbl.insert(day, encode_into(&daily, &mut scratch)?)?;
+                }
+                EntryState::DirtyDelete => {
+                    mix_daily_tbl.remove(day)?;
+                }
+                EntryState::Absent | EntryState::Clean(_) => {}
+            }
+        }
+        for (h, state) in self.mix_undo.entries {
+            match state {
+                EntryState::FreshInsert(undo) | EntryState::DirtyUpdate(undo) => {
+                    mix_undo_tbl.insert(h, encode_into(&undo, &mut scratch)?)?;
+                }
+                EntryState::DirtyDelete => {
+                    mix_undo_tbl.remove(h)?;
+                }
+                EntryState::Absent | EntryState::Clean(_) => {}
+            }
+        }
         Ok(())
     }
 }
@@ -3039,6 +3817,7 @@ struct StakeConnectResult {
     revocations: u32,
     votes_cast: Vec<(u32, u16)>,
     treasury_event_indices: Vec<u32>,
+    mix_undo: MixTreeUndo,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3050,14 +3829,17 @@ fn connect_regular_tree(
     network: DcrNetwork,
     preseeded_sbss: Option<PreseededSbss>,
     utxos_tbl: &Table<OutPointKey<'_>, &[u8]>,
+    mixed_utxos_tbl: &Table<OutPointKey<'_>, (u64, u32, u8)>,
+    mut mixing_ctx: Option<(&mut MixingSummary, bool)>,
     overlay: &mut BatchOverlay,
-) -> Result<(TreeUndo, u64, u64, u64)> {
+) -> Result<(TreeUndo, MixTreeUndo, u64, u64, u64)> {
     const TREE: u8 = 0;
 
     let mut created_txids = Vec::with_capacity(block.transactions.len());
     let mut created_utxos = Vec::new();
     let mut spent_utxos = Vec::new();
     let mut addr_deltas: BTreeMap<AddrKey, TreeAddrDelta> = BTreeMap::new();
+    let mut mix_undo = MixTreeUndo::default();
 
     let mut non_cb_out_atoms = 0u64;
     let mut regular_fees_atoms = 0u64;
@@ -3114,6 +3896,24 @@ fn connect_regular_tree(
                         *tx_addr_net.entry(ak).or_insert(0) -= utxo.value_atoms as i64;
                     }
                     spent_utxos.push((prev_txid, prev_vout, utxo));
+                    if let Some((ref mut mix_sum, has_db_mixed)) = mixing_ctx
+                        && let Some((mval, morig_h, mflags)) = overlay
+                            .mixed_utxos
+                            .remove_returning((prev_txid, prev_vout), |k| {
+                                if has_db_mixed {
+                                    Ok(mixed_utxos_tbl
+                                        .get((k.0.as_slice(), k.1))?
+                                        .map(|v| v.value()))
+                                } else {
+                                    Ok(None)
+                                }
+                            })?
+                    {
+                        apply_mix_utxo_remove(mix_sum, mval, mflags);
+                        mix_undo
+                            .spent_mixed
+                            .push((prev_txid, prev_vout, mval, morig_h, mflags));
+                    }
                 } else {
                     return Err(DbError::Invariant(format!(
                         "block {height} regular tx {} input {vin_usize} spends missing UTXO {}:{}",
@@ -3124,6 +3924,12 @@ fn connect_regular_tree(
                 }
             }
         }
+
+        let mix_info = if mixing_ctx.is_some() && !is_coinbase && height > 0 {
+            classify_mix_tx(tx, block.header.sbits)
+        } else {
+            None
+        };
 
         for (vout_usize, out) in tx.tx_out.iter().enumerate() {
             let vout = vout_usize as u32;
@@ -3177,6 +3983,18 @@ fn connect_regular_tree(
                         .insert_fresh((ak, txid_bytes, vout), val_atoms);
                 }
 
+                if let (Some(info), Some((mix_sum, _))) = (mix_info, mixing_ctx.as_mut())
+                    && val_atoms == info.denom_atoms
+                {
+                    overlay
+                        .mixed_utxos
+                        .insert_fresh((txid_bytes, vout), (val_atoms, height, 0u8));
+                    apply_mix_utxo_add(mix_sum, val_atoms, 0u8);
+                    mix_undo
+                        .created_mixed
+                        .push((txid_bytes, vout, val_atoms, 0u8));
+                }
+
                 // In the 7 grandfathered historical SBSS blocks, `connect_stake_tree` spent the
                 // pre-seeded output 0 and recorded a `spent_by` link before `connect_regular_tree`
                 // re-adds output 0 as unspent (matching `dcrd` / `dcroxide`). Clear that stale
@@ -3222,6 +4040,27 @@ fn connect_regular_tree(
             regular_fees_atoms = regular_fees_atoms.saturating_add(fee);
             fee
         };
+
+        if let (Some(info), Some((mix_sum, _))) = (mix_info, mixing_ctx.as_mut()) {
+            let ev = MixEvent {
+                height,
+                tx_index,
+                txid: txid_bytes,
+                time: block.header.timestamp,
+                kind: info.kind,
+                denom_atoms: info.denom_atoms,
+                mix_count: info.mix_count,
+                vin_count: tx.tx_in.len() as u32,
+                vout_count: tx.tx_out.len() as u32,
+                total_out_atoms: tx_out_atoms,
+                fee_atoms,
+            };
+            overlay.mix_events.insert_fresh((height, tx_index), ev);
+            apply_mix_event_add(mix_sum, height, info.kind, info.denom_atoms, info.mix_count);
+            mix_undo
+                .mix_events
+                .push((tx_index, info.kind, info.denom_atoms, info.mix_count));
+        }
 
         let tx_loc = TxLoc {
             height,
@@ -3276,6 +4115,7 @@ fn connect_regular_tree(
 
     Ok((
         undo,
+        mix_undo,
         non_cb_out_atoms,
         regular_fees_atoms,
         pow_subsidy_atoms,
@@ -3291,6 +4131,8 @@ fn connect_stake_tree(
     network: DcrNetwork,
     preseeded_sbss: Option<PreseededSbss>,
     utxos_tbl: &Table<OutPointKey<'_>, &[u8]>,
+    mixed_utxos_tbl: &Table<OutPointKey<'_>, (u64, u32, u8)>,
+    mut mixing_ctx: Option<(&mut MixingSummary, bool)>,
     overlay: &mut BatchOverlay,
 ) -> Result<StakeConnectResult> {
     const TREE: u8 = 1;
@@ -3299,6 +4141,7 @@ fn connect_stake_tree(
     let mut created_utxos = Vec::new();
     let mut spent_utxos = Vec::new();
     let mut addr_deltas: BTreeMap<AddrKey, TreeAddrDelta> = BTreeMap::new();
+    let mut mix_undo = MixTreeUndo::default();
 
     let mut total_out_atoms = 0u64;
     let mut stake_fees_atoms = 0u64;
@@ -3351,6 +4194,8 @@ fn connect_stake_tree(
         let mut tx_in_atoms = 0u64;
         let mut tx_out_atoms = 0u64;
         let mut tx_addr_net: BTreeMap<AddrKey, i64> = BTreeMap::new();
+        let mut non_null_inputs = 0u32;
+        let mut mixed_inputs = 0u32;
 
         // 1. Spend inputs (skipping SSGen stakebase input 0 and TSpend treasury input 0).
         if tx_kind == TxKind::TreasurySpend {
@@ -3417,6 +4262,26 @@ fn connect_stake_tree(
                         *tx_addr_net.entry(ak).or_insert(0) -= utxo.value_atoms as i64;
                     }
                     spent_utxos.push((prev_txid, prev_vout, utxo));
+                    non_null_inputs = non_null_inputs.saturating_add(1);
+                    if let Some((ref mut mix_sum, has_db_mixed)) = mixing_ctx
+                        && let Some((mval, morig_h, mflags)) = overlay
+                            .mixed_utxos
+                            .remove_returning((prev_txid, prev_vout), |k| {
+                                if has_db_mixed {
+                                    Ok(mixed_utxos_tbl
+                                        .get((k.0.as_slice(), k.1))?
+                                        .map(|v| v.value()))
+                                } else {
+                                    Ok(None)
+                                }
+                            })?
+                    {
+                        mixed_inputs = mixed_inputs.saturating_add(1);
+                        apply_mix_utxo_remove(mix_sum, mval, mflags);
+                        mix_undo
+                            .spent_mixed
+                            .push((prev_txid, prev_vout, mval, morig_h, mflags));
+                    }
                 } else {
                     return Err(DbError::Invariant(format!(
                         "block {height} stake tx {} input {vin_usize} spends missing UTXO {}:{}",
@@ -3427,6 +4292,11 @@ fn connect_stake_tree(
                 }
             }
         }
+
+        let propagate_mixed = mixing_ctx.is_some()
+            && matches!(tx_kind, TxKind::Ticket | TxKind::Vote | TxKind::Revocation)
+            && non_null_inputs > 0
+            && mixed_inputs == non_null_inputs;
 
         // 2. Create outputs (skipping TAdd output 0 and provably unspendable OP_RETURN outputs).
         let mut tx_tadd_amount = 0u64;
@@ -3480,6 +4350,20 @@ fn connect_stake_tree(
                     overlay
                         .addr_utxos
                         .insert_fresh((ak, txid_bytes, vout), val_atoms);
+                }
+
+                if propagate_mixed && let Some((mix_sum, _)) = mixing_ctx.as_mut() {
+                    let is_ticket =
+                        tx_kind == TxKind::Ticket && script_kind == ScriptKind::TicketSubmission;
+                    let flags =
+                        MIX_UTXO_FLAG_STAKE_TREE | if is_ticket { MIX_UTXO_FLAG_TICKET } else { 0 };
+                    overlay
+                        .mixed_utxos
+                        .insert_fresh((txid_bytes, vout), (val_atoms, height, flags));
+                    apply_mix_utxo_add(mix_sum, val_atoms, flags);
+                    mix_undo
+                        .created_mixed
+                        .push((txid_bytes, vout, val_atoms, flags));
                 }
             }
 
@@ -3621,7 +4505,208 @@ fn connect_stake_tree(
         revocations,
         votes_cast,
         treasury_event_indices,
+        mix_undo,
     })
+}
+
+fn apply_mix_utxo_add(summary: &mut MixingSummary, value_atoms: u64, flags: u8) {
+    summary.anonymity_set_atoms = summary.anonymity_set_atoms.saturating_add(value_atoms);
+    summary.mixed_utxo_count = summary.mixed_utxo_count.saturating_add(1);
+    if (flags & MIX_UTXO_FLAG_TICKET) != 0 {
+        summary.mixed_ticket_atoms = summary.mixed_ticket_atoms.saturating_add(value_atoms);
+        summary.mixed_ticket_count = summary.mixed_ticket_count.saturating_add(1);
+    }
+}
+
+fn apply_mix_utxo_remove(summary: &mut MixingSummary, value_atoms: u64, flags: u8) {
+    summary.anonymity_set_atoms = summary.anonymity_set_atoms.saturating_sub(value_atoms);
+    summary.mixed_utxo_count = summary.mixed_utxo_count.saturating_sub(1);
+    if (flags & MIX_UTXO_FLAG_TICKET) != 0 {
+        summary.mixed_ticket_atoms = summary.mixed_ticket_atoms.saturating_sub(value_atoms);
+        summary.mixed_ticket_count = summary.mixed_ticket_count.saturating_sub(1);
+    }
+}
+
+fn apply_mix_event_add(
+    summary: &mut MixingSummary,
+    height: u32,
+    kind: MixTxKind,
+    denom_atoms: u64,
+    mix_count: u32,
+) {
+    let vol = denom_atoms.saturating_mul(u64::from(mix_count));
+    match kind {
+        MixTxKind::CoinShuffle => {
+            summary.total_mix_txs = summary.total_mix_txs.saturating_add(1);
+            summary.total_mix_volume_atoms = summary.total_mix_volume_atoms.saturating_add(vol);
+            summary.total_mix_outputs = summary
+                .total_mix_outputs
+                .saturating_add(u64::from(mix_count));
+            if let Some(di) = cspp_denom_index(denom_atoms) {
+                summary.denom_tx_counts[di] = summary.denom_tx_counts[di].saturating_add(1);
+                summary.denom_output_counts[di] =
+                    summary.denom_output_counts[di].saturating_add(u64::from(mix_count));
+            }
+        }
+        MixTxKind::MixedSplit => {
+            summary.total_mixed_split_txs = summary.total_mixed_split_txs.saturating_add(1);
+            summary.total_split_volume_atoms = summary.total_split_volume_atoms.saturating_add(vol);
+            summary.total_split_outputs = summary
+                .total_split_outputs
+                .saturating_add(u64::from(mix_count));
+        }
+    }
+    if summary.first_mix_height.is_none_or(|h| height < h) {
+        summary.first_mix_height = Some(height);
+    }
+    if summary.last_mix_height.is_none_or(|h| height > h) {
+        summary.last_mix_height = Some(height);
+    }
+}
+
+fn apply_mix_event_remove(
+    summary: &mut MixingSummary,
+    kind: MixTxKind,
+    denom_atoms: u64,
+    mix_count: u32,
+) {
+    let vol = denom_atoms.saturating_mul(u64::from(mix_count));
+    match kind {
+        MixTxKind::CoinShuffle => {
+            summary.total_mix_txs = summary.total_mix_txs.saturating_sub(1);
+            summary.total_mix_volume_atoms = summary.total_mix_volume_atoms.saturating_sub(vol);
+            summary.total_mix_outputs = summary
+                .total_mix_outputs
+                .saturating_sub(u64::from(mix_count));
+            if let Some(di) = cspp_denom_index(denom_atoms) {
+                summary.denom_tx_counts[di] = summary.denom_tx_counts[di].saturating_sub(1);
+                summary.denom_output_counts[di] =
+                    summary.denom_output_counts[di].saturating_sub(u64::from(mix_count));
+            }
+        }
+        MixTxKind::MixedSplit => {
+            summary.total_mixed_split_txs = summary.total_mixed_split_txs.saturating_sub(1);
+            summary.total_split_volume_atoms = summary.total_split_volume_atoms.saturating_sub(vol);
+            summary.total_split_outputs = summary
+                .total_split_outputs
+                .saturating_sub(u64::from(mix_count));
+        }
+    }
+}
+
+fn apply_daily_mix_event_add(
+    daily: &mut DailyMixStats,
+    kind: MixTxKind,
+    denom_atoms: u64,
+    mix_count: u32,
+) {
+    let vol = denom_atoms.saturating_mul(u64::from(mix_count));
+    match kind {
+        MixTxKind::CoinShuffle => {
+            daily.mix_tx_count = daily.mix_tx_count.saturating_add(1);
+            daily.mix_volume_atoms = daily.mix_volume_atoms.saturating_add(vol);
+            daily.mix_outputs = daily.mix_outputs.saturating_add(u64::from(mix_count));
+        }
+        MixTxKind::MixedSplit => {
+            daily.mixed_split_tx_count = daily.mixed_split_tx_count.saturating_add(1);
+            daily.split_volume_atoms = daily.split_volume_atoms.saturating_add(vol);
+            daily.split_outputs = daily.split_outputs.saturating_add(u64::from(mix_count));
+        }
+    }
+}
+
+fn apply_daily_mix_event_remove(
+    daily: &mut DailyMixStats,
+    kind: MixTxKind,
+    denom_atoms: u64,
+    mix_count: u32,
+) {
+    let vol = denom_atoms.saturating_mul(u64::from(mix_count));
+    match kind {
+        MixTxKind::CoinShuffle => {
+            daily.mix_tx_count = daily.mix_tx_count.saturating_sub(1);
+            daily.mix_volume_atoms = daily.mix_volume_atoms.saturating_sub(vol);
+            daily.mix_outputs = daily.mix_outputs.saturating_sub(u64::from(mix_count));
+        }
+        MixTxKind::MixedSplit => {
+            daily.mixed_split_tx_count = daily.mixed_split_tx_count.saturating_sub(1);
+            daily.split_volume_atoms = daily.split_volume_atoms.saturating_sub(vol);
+            daily.split_outputs = daily.split_outputs.saturating_sub(u64::from(mix_count));
+        }
+    }
+}
+
+fn undo_mix_tree_changes(
+    height: u32,
+    undo: &MixTreeUndo,
+    mark_disapproved: bool,
+    overlay: &mut BatchOverlay,
+    mixing_summary: &mut MixingSummary,
+) {
+    let mut add_anon = 0u64;
+    let mut add_cnt = 0u64;
+    let mut add_tkt_atoms = 0u64;
+    let mut add_tkt_cnt = 0u64;
+    for &(txid, vout, val, orig_h, flags) in &undo.spent_mixed {
+        add_anon = add_anon.saturating_add(val);
+        add_cnt = add_cnt.saturating_add(1);
+        if (flags & MIX_UTXO_FLAG_TICKET) != 0 {
+            add_tkt_atoms = add_tkt_atoms.saturating_add(val);
+            add_tkt_cnt = add_tkt_cnt.saturating_add(1);
+        }
+        let orig_tree = u8::from((flags & MIX_UTXO_FLAG_STAKE_TREE) != 0);
+        if orig_h == height && (!mark_disapproved || orig_tree == 0) {
+            continue;
+        }
+        overlay
+            .mixed_utxos
+            .insert_any((txid, vout), (val, orig_h, flags));
+    }
+
+    let mut sub_anon = 0u64;
+    let mut sub_cnt = 0u64;
+    let mut sub_tkt_atoms = 0u64;
+    let mut sub_tkt_cnt = 0u64;
+    for &(txid, vout, val, flags) in &undo.created_mixed {
+        sub_anon = sub_anon.saturating_add(val);
+        sub_cnt = sub_cnt.saturating_add(1);
+        if (flags & MIX_UTXO_FLAG_TICKET) != 0 {
+            sub_tkt_atoms = sub_tkt_atoms.saturating_add(val);
+            sub_tkt_cnt = sub_tkt_cnt.saturating_add(1);
+        }
+        overlay.mixed_utxos.remove_blind((txid, vout));
+    }
+
+    mixing_summary.anonymity_set_atoms = mixing_summary
+        .anonymity_set_atoms
+        .saturating_add(add_anon)
+        .saturating_sub(sub_anon);
+    mixing_summary.mixed_utxo_count = mixing_summary
+        .mixed_utxo_count
+        .saturating_add(add_cnt)
+        .saturating_sub(sub_cnt);
+    mixing_summary.mixed_ticket_atoms = mixing_summary
+        .mixed_ticket_atoms
+        .saturating_add(add_tkt_atoms)
+        .saturating_sub(sub_tkt_atoms);
+    mixing_summary.mixed_ticket_count = mixing_summary
+        .mixed_ticket_count
+        .saturating_add(add_tkt_cnt)
+        .saturating_sub(sub_tkt_cnt);
+
+    for &(tx_index, kind, denom, count) in &undo.mix_events {
+        overlay.mix_events.remove_blind((height, tx_index));
+        apply_mix_event_remove(mixing_summary, kind, denom, count);
+    }
+}
+
+fn refresh_mix_height_bounds(
+    mixing_summary: &mut MixingSummary,
+    mix_events_tbl: &Table<(u32, u32), &[u8]>,
+) -> Result<()> {
+    mixing_summary.first_mix_height = mix_events_tbl.first()?.map(|(k, _)| k.value().0);
+    mixing_summary.last_mix_height = mix_events_tbl.last()?.map(|(k, _)| k.value().0);
+    Ok(())
 }
 
 fn record_addr_deltas(
@@ -3980,6 +5065,10 @@ mod sbss_tests {
                         let mut undo_tbl = txn.open_table(UNDO_LOG).unwrap();
                         let mut block_txids_tbl = txn.open_table(BLOCK_TXIDS).unwrap();
                         let mut block_final_state_tbl = txn.open_table(BLOCK_FINAL_STATE).unwrap();
+                        let mut mixed_utxos_tbl = txn.open_table(MIXED_UTXOS).unwrap();
+                        let mut mix_events_tbl = txn.open_table(MIX_EVENTS).unwrap();
+                        let mut mix_daily_tbl = txn.open_table(MIX_DAILY).unwrap();
+                        let mut mix_undo_tbl = txn.open_table(MIX_UNDO).unwrap();
                         let mut overlay = BatchOverlay::default();
 
                         let pre_a = preseed_sbss_output_for_txid(
@@ -3999,10 +5088,12 @@ mod sbss_tests {
                             DcrNetwork::Mainnet,
                             pre_a,
                             &utxos_tbl,
+                            &mixed_utxos_tbl,
+                            None,
                             &mut overlay,
                         )
                         .unwrap();
-                        let (reg_a, _, _, _) = connect_regular_tree(
+                        let (reg_a, _, _, _, _) = connect_regular_tree(
                             1_106_817,
                             &blk_a,
                             &[reg_txid_a],
@@ -4010,6 +5101,8 @@ mod sbss_tests {
                             DcrNetwork::Mainnet,
                             pre_a,
                             &utxos_tbl,
+                            &mixed_utxos_tbl,
+                            None,
                             &mut overlay,
                         )
                         .unwrap();
@@ -4029,6 +5122,10 @@ mod sbss_tests {
                                 &mut undo_tbl,
                                 &mut block_txids_tbl,
                                 &mut block_final_state_tbl,
+                                &mut mixed_utxos_tbl,
+                                &mut mix_events_tbl,
+                                &mut mix_daily_tbl,
+                                &mut mix_undo_tbl,
                             )
                             .unwrap();
                         (stake_a.undo, reg_a)
@@ -4062,6 +5159,10 @@ mod sbss_tests {
                         let mut undo_tbl = txn.open_table(UNDO_LOG).unwrap();
                         let mut block_txids_tbl = txn.open_table(BLOCK_TXIDS).unwrap();
                         let mut block_final_state_tbl = txn.open_table(BLOCK_FINAL_STATE).unwrap();
+                        let mut mixed_utxos_tbl = txn.open_table(MIXED_UTXOS).unwrap();
+                        let mut mix_events_tbl = txn.open_table(MIX_EVENTS).unwrap();
+                        let mut mix_daily_tbl = txn.open_table(MIX_DAILY).unwrap();
+                        let mut mix_undo_tbl = txn.open_table(MIX_UNDO).unwrap();
                         let mut overlay = BatchOverlay::default();
 
                         let pre_b = preseed_sbss_output_for_txid(
@@ -4081,10 +5182,12 @@ mod sbss_tests {
                             DcrNetwork::Mainnet,
                             pre_b,
                             &utxos_tbl,
+                            &mixed_utxos_tbl,
+                            None,
                             &mut overlay,
                         )
                         .unwrap();
-                        let (reg_b, _, _, _) = connect_regular_tree(
+                        let (reg_b, _, _, _, _) = connect_regular_tree(
                             1_106_831,
                             &blk_b,
                             &[cb_txid_b, reg_txid_b],
@@ -4092,6 +5195,8 @@ mod sbss_tests {
                             DcrNetwork::Mainnet,
                             pre_b,
                             &utxos_tbl,
+                            &mixed_utxos_tbl,
+                            None,
                             &mut overlay,
                         )
                         .unwrap();
@@ -4111,6 +5216,10 @@ mod sbss_tests {
                                 &mut undo_tbl,
                                 &mut block_txids_tbl,
                                 &mut block_final_state_tbl,
+                                &mut mixed_utxos_tbl,
+                                &mut mix_events_tbl,
+                                &mut mix_daily_tbl,
+                                &mut mix_undo_tbl,
                             )
                             .unwrap();
                         (stake_b.undo, reg_b)
@@ -4137,6 +5246,10 @@ mod sbss_tests {
                     let mut undo_tbl = txn.open_table(UNDO_LOG).unwrap();
                     let mut block_txids_tbl = txn.open_table(BLOCK_TXIDS).unwrap();
                     let mut block_final_state_tbl = txn.open_table(BLOCK_FINAL_STATE).unwrap();
+                    let mut mixed_utxos_tbl = txn.open_table(MIXED_UTXOS).unwrap();
+                    let mut mix_events_tbl = txn.open_table(MIX_EVENTS).unwrap();
+                    let mut mix_daily_tbl = txn.open_table(MIX_DAILY).unwrap();
+                    let mut mix_undo_tbl = txn.open_table(MIX_UNDO).unwrap();
                     let mut overlay = BatchOverlay::default();
 
                     let pre_a = preseed_sbss_output_for_txid(
@@ -4156,10 +5269,12 @@ mod sbss_tests {
                         DcrNetwork::Mainnet,
                         pre_a,
                         &utxos_tbl,
+                        &mixed_utxos_tbl,
+                        None,
                         &mut overlay,
                     )
                     .unwrap();
-                    let (reg_a, _, _, _) = connect_regular_tree(
+                    let (reg_a, _, _, _, _) = connect_regular_tree(
                         1_106_817,
                         &blk_a,
                         &[reg_txid_a],
@@ -4167,6 +5282,8 @@ mod sbss_tests {
                         DcrNetwork::Mainnet,
                         pre_a,
                         &utxos_tbl,
+                        &mixed_utxos_tbl,
+                        None,
                         &mut overlay,
                     )
                     .unwrap();
@@ -4204,10 +5321,12 @@ mod sbss_tests {
                         DcrNetwork::Mainnet,
                         pre_b,
                         &utxos_tbl,
+                        &mixed_utxos_tbl,
+                        None,
                         &mut overlay,
                     )
                     .unwrap();
-                    let (reg_b, _, _, _) = connect_regular_tree(
+                    let (reg_b, _, _, _, _) = connect_regular_tree(
                         1_106_831,
                         &blk_b,
                         &[cb_txid_b, reg_txid_b],
@@ -4215,6 +5334,8 @@ mod sbss_tests {
                         DcrNetwork::Mainnet,
                         pre_b,
                         &utxos_tbl,
+                        &mixed_utxos_tbl,
+                        None,
                         &mut overlay,
                     )
                     .unwrap();
@@ -4235,6 +5356,10 @@ mod sbss_tests {
                             &mut undo_tbl,
                             &mut block_txids_tbl,
                             &mut block_final_state_tbl,
+                            &mut mixed_utxos_tbl,
+                            &mut mix_events_tbl,
+                            &mut mix_daily_tbl,
+                            &mut mix_undo_tbl,
                         )
                         .unwrap();
                     (stake_a.undo, reg_a, stake_b.undo, reg_b)
@@ -4277,6 +5402,10 @@ mod sbss_tests {
                     let mut undo_tbl = txn.open_table(UNDO_LOG).unwrap();
                     let mut block_txids_tbl = txn.open_table(BLOCK_TXIDS).unwrap();
                     let mut block_final_state_tbl = txn.open_table(BLOCK_FINAL_STATE).unwrap();
+                    let mut mixed_utxos_tbl = txn.open_table(MIXED_UTXOS).unwrap();
+                    let mut mix_events_tbl = txn.open_table(MIX_EVENTS).unwrap();
+                    let mut mix_daily_tbl = txn.open_table(MIX_DAILY).unwrap();
+                    let mut mix_undo_tbl = txn.open_table(MIX_UNDO).unwrap();
                     let mut overlay = BatchOverlay::default();
 
                     undo_tree_changes(1_106_831, &reg_undo_b, false, &tx_loc_tbl, &mut overlay)
@@ -4299,6 +5428,10 @@ mod sbss_tests {
                             &mut undo_tbl,
                             &mut block_txids_tbl,
                             &mut block_final_state_tbl,
+                            &mut mixed_utxos_tbl,
+                            &mut mix_events_tbl,
+                            &mut mix_daily_tbl,
+                            &mut mix_undo_tbl,
                         )
                         .unwrap();
                 }
@@ -4329,6 +5462,10 @@ mod sbss_tests {
                     let mut undo_tbl = txn.open_table(UNDO_LOG).unwrap();
                     let mut block_txids_tbl = txn.open_table(BLOCK_TXIDS).unwrap();
                     let mut block_final_state_tbl = txn.open_table(BLOCK_FINAL_STATE).unwrap();
+                    let mut mixed_utxos_tbl = txn.open_table(MIXED_UTXOS).unwrap();
+                    let mut mix_events_tbl = txn.open_table(MIX_EVENTS).unwrap();
+                    let mut mix_daily_tbl = txn.open_table(MIX_DAILY).unwrap();
+                    let mut mix_undo_tbl = txn.open_table(MIX_UNDO).unwrap();
                     let mut overlay = BatchOverlay::default();
 
                     undo_tree_changes(1_106_817, &reg_undo_a, false, &tx_loc_tbl, &mut overlay)
@@ -4351,6 +5488,10 @@ mod sbss_tests {
                             &mut undo_tbl,
                             &mut block_txids_tbl,
                             &mut block_final_state_tbl,
+                            &mut mixed_utxos_tbl,
+                            &mut mix_events_tbl,
+                            &mut mix_daily_tbl,
+                            &mut mix_undo_tbl,
                         )
                         .unwrap();
                 }

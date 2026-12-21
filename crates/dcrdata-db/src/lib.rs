@@ -14,9 +14,12 @@ pub use error::{DbError, Result};
 pub use network::DcrNetwork;
 pub use types::{
     AddrKey, AddrTotals, AddrUndoDelta, AgendaChoiceTally, AgendaSummary, BlockBlobPtr,
-    BlockHeaderInfo, BlockMeta, BlockUndo, ChainSummary, CrawledNode, DailyStats, GeoRecord,
-    HeaderMeta, PowEra, ResolvedAddrUtxo, ScriptKind, TreasuryEvent, TreasuryEventKind, TreeUndo,
-    TxKind, TxLoc, UtxoEntry, classify_standalone_tx, classify_tx,
+    BlockHeaderInfo, BlockMeta, BlockMixUndo, BlockUndo, CSPP_DENOM_EXPONENTS, CSPP_DENOMINATIONS,
+    ChainSummary, CrawledNode, DailyMixStats, DailyStats, GeoRecord, HeaderMeta,
+    MIX_UTXO_FLAG_STAKE_TREE, MIX_UTXO_FLAG_TICKET, MixEvent, MixTreeUndo, MixTxInfo, MixTxKind,
+    MixingSummary, PowEra, ResolvedAddrUtxo, SOLO_TICKET_MIX_FEE, ScriptKind, TreasuryEvent,
+    TreasuryEventKind, TreeUndo, TxKind, TxLoc, UtxoEntry, classify_mix_tx, classify_standalone_tx,
+    classify_tx, cspp_denom_index, is_mix_tx, is_mixed_split_tx,
 };
 
 use std::path::Path;
@@ -1492,5 +1495,381 @@ mod tests {
             err.to_string().contains("exceed inputs"),
             "expected value conservation error, got: {err}"
         );
+    }
+
+    #[test]
+    fn stakeshuffle_mixing_lifecycle_propagation_disapproval_rollback_and_backfill() {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), DcrNetwork::Simnet, 16 * 1024 * 1024).unwrap();
+
+        let alice_h = [0x71; 20];
+        let bob_h = [0x72; 20];
+        let carol_h = [0x73; 20];
+        let genesis = DcrNetwork::Simnet.params().genesis_block.clone();
+        let sbits = 5_0000_0000i64;
+
+        // Block 1 (Day 1): Coinbase with three 30 DCR outputs (vout 1, 2, 3 -> 90 DCR total).
+        let mut cb1 = make_coinbase(1, p2pkh_script(alice_h), 30_0000_0000);
+        cb1.tx_out.push(TxOut {
+            value: 30_0000_0000,
+            version: 0,
+            pk_script: p2pkh_script(bob_h),
+        });
+        cb1.tx_out.push(TxOut {
+            value: 30_0000_0000,
+            version: 0,
+            pk_script: p2pkh_script(carol_h),
+        });
+        let cb1_id = cb1.tx_hash();
+        let mut blk1 = make_block(&genesis, 1, 1_700_000_000, 0x0001, vec![cb1], vec![]);
+        blk1.header.sbits = sbits;
+
+        // Block 2 (Day 1): CoinShuffle++ mix (4 x 2^30 outputs + 3 change outputs, fee 0.001 DCR).
+        let d30 = (1u64 << 30) as i64;
+        let mix1 = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: [1u32, 2, 3]
+                .into_iter()
+                .map(|vout| TxIn {
+                    previous_out_point: OutPoint {
+                        hash: cb1_id,
+                        index: vout,
+                        tree: TX_TREE_REGULAR,
+                    },
+                    sequence: u32::MAX,
+                    value_in: 30_0000_0000,
+                    block_height: 1,
+                    block_index: 0,
+                    signature_script: vec![OP_0],
+                })
+                .collect(),
+            tx_out: vec![
+                TxOut {
+                    value: d30,
+                    version: 0,
+                    pk_script: p2pkh_script(alice_h),
+                },
+                TxOut {
+                    value: d30,
+                    version: 0,
+                    pk_script: p2pkh_script(bob_h),
+                },
+                TxOut {
+                    value: d30,
+                    version: 0,
+                    pk_script: p2pkh_script(carol_h),
+                },
+                TxOut {
+                    value: d30,
+                    version: 0,
+                    pk_script: p2pkh_script(alice_h),
+                },
+                TxOut {
+                    value: 1_500_000_000,
+                    version: 0,
+                    pk_script: p2pkh_script(alice_h),
+                },
+                TxOut {
+                    value: 1_500_000_000,
+                    version: 0,
+                    pk_script: p2pkh_script(bob_h),
+                },
+                TxOut {
+                    value: 1_704_932_704,
+                    version: 0,
+                    pk_script: p2pkh_script(carol_h),
+                },
+            ],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let mix1_id = mix1.tx_hash();
+        let cb2 = make_coinbase(2, p2pkh_script(alice_h), 10_0010_0000);
+        let mut blk2 = make_block(&blk1, 2, 1_700_000_300, 0x0001, vec![cb2, mix1], vec![]);
+        blk2.header.sbits = sbits;
+
+        // Block 3 (Day 1):
+        // - Stake tree: Ticket (SStx) spending mixed output mix1:0 -> propagates mixed to OP_SSTX & OP_SSTXCHANGE.
+        // - Regular tree: unmixed exit spending mix1:1, plus Mixed Ticket Split spending mix1:2, mix1:3, mix1:4.
+        let ticket = make_sstx(mix1_id, 0, d30, sbits, 50_000, alice_h);
+        let ticket_id = ticket.tx_hash();
+        let exit_tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: mix1_id,
+                    index: 1,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: d30,
+                block_height: 2,
+                block_index: 1,
+                signature_script: vec![OP_0],
+            }],
+            tx_out: vec![TxOut {
+                value: d30 - 41_824,
+                version: 0,
+                pk_script: p2pkh_script(bob_h),
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let split_amt = sbits + SOLO_TICKET_MIX_FEE;
+        let split_tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![
+                TxIn {
+                    previous_out_point: OutPoint {
+                        hash: mix1_id,
+                        index: 2,
+                        tree: TX_TREE_REGULAR,
+                    },
+                    sequence: u32::MAX,
+                    value_in: d30,
+                    block_height: 2,
+                    block_index: 1,
+                    signature_script: vec![OP_0],
+                },
+                TxIn {
+                    previous_out_point: OutPoint {
+                        hash: mix1_id,
+                        index: 3,
+                        tree: TX_TREE_REGULAR,
+                    },
+                    sequence: u32::MAX,
+                    value_in: d30,
+                    block_height: 2,
+                    block_index: 1,
+                    signature_script: vec![OP_0],
+                },
+                TxIn {
+                    previous_out_point: OutPoint {
+                        hash: mix1_id,
+                        index: 4,
+                        tree: TX_TREE_REGULAR,
+                    },
+                    sequence: u32::MAX,
+                    value_in: 1_500_000_000,
+                    block_height: 2,
+                    block_index: 1,
+                    signature_script: vec![OP_0],
+                },
+            ],
+            tx_out: vec![
+                TxOut {
+                    value: split_amt,
+                    version: 0,
+                    pk_script: p2pkh_script(alice_h),
+                },
+                TxOut {
+                    value: split_amt,
+                    version: 0,
+                    pk_script: p2pkh_script(bob_h),
+                },
+                TxOut {
+                    value: split_amt,
+                    version: 0,
+                    pk_script: p2pkh_script(carol_h),
+                },
+                TxOut {
+                    value: 700_000_000,
+                    version: 0,
+                    pk_script: p2pkh_script(alice_h),
+                },
+                TxOut {
+                    value: 700_000_000,
+                    version: 0,
+                    pk_script: p2pkh_script(bob_h),
+                },
+                TxOut {
+                    value: 747_464_708,
+                    version: 0,
+                    pk_script: p2pkh_script(carol_h),
+                },
+            ],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let split_id = split_tx.tx_hash();
+        let cb3 = make_coinbase(3, p2pkh_script(alice_h), 1_000_051_824);
+        let mut blk3 = make_block(
+            &blk2,
+            3,
+            1_700_000_600,
+            0x0001,
+            vec![cb3, exit_tx, split_tx],
+            vec![ticket],
+        );
+        blk3.header.sbits = sbits;
+
+        // Block 4 (Day 2): Vote (SSGen) spending mixed ticket -> propagates mixed to vote reward.
+        let vote = make_ssgen(
+            blk3.block_hash(),
+            3,
+            ticket_id,
+            sbits,
+            1_5000_0000,
+            0x0001,
+            11,
+            alice_h,
+        );
+        let vote_id = vote.tx_hash();
+        let cb4 = make_coinbase(4, p2pkh_script(alice_h), 10_0000_0000);
+        let mut blk4 = make_block(&blk3, 4, 1_700_086_400, 0x0001, vec![cb4], vec![vote]);
+        blk4.header.sbits = sbits;
+
+        // Block 5 (Day 2): CoinShuffle++ mix (4 x 2^28 outputs) spending unmixed split change.
+        let d28 = (1u64 << 28) as i64;
+        let mix2 = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: [3u32, 4, 5]
+                .into_iter()
+                .zip([700_000_000i64, 700_000_000, 747_464_708])
+                .map(|(vout, val)| TxIn {
+                    previous_out_point: OutPoint {
+                        hash: split_id,
+                        index: vout,
+                        tree: TX_TREE_REGULAR,
+                    },
+                    sequence: u32::MAX,
+                    value_in: val,
+                    block_height: 3,
+                    block_index: 2,
+                    signature_script: vec![OP_0],
+                })
+                .collect(),
+            tx_out: vec![
+                TxOut {
+                    value: d28,
+                    version: 0,
+                    pk_script: p2pkh_script(alice_h),
+                },
+                TxOut {
+                    value: d28,
+                    version: 0,
+                    pk_script: p2pkh_script(bob_h),
+                },
+                TxOut {
+                    value: d28,
+                    version: 0,
+                    pk_script: p2pkh_script(carol_h),
+                },
+                TxOut {
+                    value: d28,
+                    version: 0,
+                    pk_script: p2pkh_script(alice_h),
+                },
+                TxOut {
+                    value: 500_000_000,
+                    version: 0,
+                    pk_script: p2pkh_script(bob_h),
+                },
+                TxOut {
+                    value: 573_712_884,
+                    version: 0,
+                    pk_script: p2pkh_script(carol_h),
+                },
+            ],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let cb5 = make_coinbase(5, p2pkh_script(alice_h), 10_0001_0000);
+        let mut blk5 = make_block(&blk4, 5, 1_700_086_700, 0x0001, vec![cb5, mix2], vec![]);
+        blk5.header.sbits = sbits;
+
+        // Block 6 (Day 2): DISAPPROVES Block 5's regular tree (`vote_bits = 0x0000`).
+        let cb6 = make_coinbase(6, p2pkh_script(alice_h), 10_0000_0000);
+        let mut blk6 = make_block(&blk5, 6, 1_700_087_000, 0x0000, vec![cb6], vec![]);
+        blk6.header.sbits = sbits;
+
+        // Connect blocks 0..=2 and verify Block 2 CoinShuffle++ state.
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1), (2, &blk2)])
+            .unwrap();
+        let m2 = store.mixing_summary().unwrap();
+        assert_eq!(m2.anonymity_set_atoms, 4 * (1u64 << 30));
+        assert_eq!(m2.mixed_utxo_count, 4);
+        assert_eq!(m2.total_mix_txs, 1);
+        assert_eq!(m2.total_mix_outputs, 4);
+        assert_eq!(m2.denom_tx_counts[3], 1);
+        assert_eq!(m2.denom_output_counts[3], 4);
+        assert_eq!(m2.first_mix_height, Some(2));
+        assert_eq!(m2.last_mix_height, Some(2));
+        assert!(store.is_mixed_utxo(&mix1_id, 0).unwrap());
+        assert!(!store.is_mixed_utxo(&mix1_id, 4).unwrap());
+
+        // Connect Block 3 (mixed ticket + unmixed exit + mixed ticket split).
+        store.connect_blocks_batch(&[(3, &blk3)]).unwrap();
+        let m3 = store.mixing_summary().unwrap();
+        assert_eq!(m3.anonymity_set_atoms, 2_573_700_764);
+        assert_eq!(m3.mixed_utxo_count, 5);
+        assert_eq!(m3.mixed_ticket_count, 1);
+        assert_eq!(m3.mixed_ticket_atoms, 500_000_000);
+        assert_eq!(m3.total_mixed_split_txs, 1);
+        assert_eq!(m3.total_split_outputs, 3);
+        assert_eq!(m3.total_split_volume_atoms, 1_500_008_940);
+        assert!(store.is_mixed_utxo(&ticket_id, 0).unwrap());
+        assert!(store.is_mixed_utxo(&ticket_id, 2).unwrap());
+        assert!(store.is_mixed_utxo(&split_id, 0).unwrap());
+        assert!(!store.is_mixed_utxo(&split_id, 3).unwrap());
+
+        // Connect Block 4 (vote on mixed ticket -> ticket spent, vote reward stays mixed).
+        store.connect_blocks_batch(&[(4, &blk4)]).unwrap();
+        let m4 = store.mixing_summary().unwrap();
+        assert_eq!(m4.mixed_ticket_count, 0);
+        assert_eq!(m4.mixed_ticket_atoms, 0);
+        assert_eq!(m4.anonymity_set_atoms, 2_723_700_764);
+        assert_eq!(m4.mixed_utxo_count, 5);
+        assert!(!store.is_mixed_utxo(&ticket_id, 0).unwrap());
+        assert!(store.is_mixed_utxo(&vote_id, 2).unwrap());
+
+        // Connect Block 5 (2^28 mix), then Block 6 (disapproves Block 5's regular tree).
+        store.connect_blocks_batch(&[(5, &blk5)]).unwrap();
+        let m5 = store.mixing_summary().unwrap();
+        assert_eq!(m5.total_mix_txs, 2);
+        assert_eq!(m5.denom_tx_counts[4], 1);
+        assert_eq!(m5.anonymity_set_atoms, 3_797_442_588);
+        assert_eq!(m5.last_mix_height, Some(5));
+
+        store.connect_blocks_batch(&[(6, &blk6)]).unwrap();
+        let m6 = store.mixing_summary().unwrap();
+        assert_eq!(m6.total_mix_txs, 1);
+        assert_eq!(m6.denom_tx_counts[4], 0);
+        assert_eq!(m6.anonymity_set_atoms, 2_723_700_764);
+        assert_eq!(m6.mixed_utxo_count, 5);
+        assert_eq!(m6.last_mix_height, Some(3));
+        assert_eq!(store.list_mix_events(10).unwrap().len(), 2);
+        assert_eq!(store.list_daily_mix_stats().unwrap().len(), 2);
+
+        // Verify backfill_mixing() on cleared mixing tables reproduces live state byte-for-byte.
+        let dump_live = store.debug_dump_all_tables().unwrap();
+        store.debug_clear_mixing_tables().unwrap();
+        assert_eq!(store.mixing_summary().unwrap(), MixingSummary::default());
+        assert_eq!(store.mixing_backfilled_height().unwrap(), None);
+        assert_eq!(store.backfill_mixing().unwrap(), 7);
+        assert_eq!(store.backfill_mixing().unwrap(), 0);
+        assert_eq!(store.mixing_backfilled_height().unwrap(), Some(6));
+        assert_eq!(store.debug_dump_all_tables().unwrap(), dump_live);
+
+        // Roll back Block 6 -> Block 5's disapproved regular mix is restored!
+        store.rollback_to_height(5).unwrap();
+        let m5_restored = store.mixing_summary().unwrap();
+        assert_eq!(m5_restored, m5);
+        assert_eq!(store.list_mix_events(10).unwrap().len(), 3);
+
+        // Roll back to Block 1 -> mixing state returns cleanly to zero.
+        store.rollback_to_height(1).unwrap();
+        assert_eq!(store.mixing_summary().unwrap(), MixingSummary::default());
+        assert_eq!(store.list_mix_events(10).unwrap(), [] as [MixEvent; 0]);
+        assert_eq!(
+            store.list_daily_mix_stats().unwrap(),
+            [] as [(u32, DailyMixStats); 0]
+        );
+        assert_eq!(store.mixing_backfilled_height().unwrap(), Some(1));
     }
 }

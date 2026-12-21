@@ -103,7 +103,7 @@ pub struct AppState {
 pub struct Chrome {
     /// Page `<title>` prefix.
     pub title: String,
-    /// Active sidebar navigation key (`dashboard`, `blocks`, `mempool`, `staking`, `treasury`, `governance`, `map`, `nodes`, `charts`, `tools`, `api`).
+    /// Active sidebar navigation key (`dashboard`, `blocks`, `mempool`, `staking`, `privacy`, `treasury`, `governance`, `map`, `nodes`, `charts`, `tools`, `api`).
     pub active_nav: &'static str,
     /// Network label (`Mainnet`, `Testnet3`, `Simnet`, `Regnet`).
     pub net_name: &'static str,

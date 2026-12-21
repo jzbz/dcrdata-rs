@@ -9,7 +9,10 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use dcrdata_crawler::{NetworkNode, NetworkSummary, RankedCount};
-use dcrdata_db::{AddrKey, AgendaSummary, BlockMeta, TxKind, classify_tx};
+use dcrdata_db::{
+    AddrKey, AgendaSummary, BlockMeta, CSPP_DENOM_EXPONENTS, CSPP_DENOMINATIONS, MixTxKind, TxKind,
+    classify_mix_tx, classify_tx,
+};
 use dcroxide_chainhash::Hash;
 use dcroxide_txscript::stdaddr::decode_address_v0;
 use dcroxide_wire::MsgTx;
@@ -182,6 +185,8 @@ struct MempoolRow {
     txid_short: String,
     tx_kind_label: &'static str,
     badge_class: &'static str,
+    mix_badge_label: Option<&'static str>,
+    mix_badge_class: &'static str,
     out_dcr: String,
     fee_dcr: String,
     size: usize,
@@ -190,6 +195,29 @@ struct MempoolRow {
 
 fn kind_badge_from_api_name(name: &str) -> &'static str {
     TxKind::from_api_name(name).map_or("badge", tx_kind_badge_class)
+}
+
+const fn mix_kind_badge_class(kind: MixTxKind) -> &'static str {
+    match kind {
+        MixTxKind::CoinShuffle => "badge badge-teal",
+        MixTxKind::MixedSplit => "badge badge-violet",
+    }
+}
+
+fn mix_badge_from_api_name(name: Option<&str>) -> &'static str {
+    match name {
+        Some("mixed_split") => "badge badge-violet",
+        _ => "badge badge-teal",
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn mixed_ticket_pool_percent(mixed_ticket_count: u64, pool_size: u32) -> f64 {
+    if pool_size == 0 {
+        0.0
+    } else {
+        ((mixed_ticket_count as f64 / f64::from(pool_size)) * 100.0).clamp(0.0, 100.0)
+    }
 }
 
 // ── Dashboard (/) ────────────────────────────────────────────────────────────
@@ -214,6 +242,19 @@ struct DashboardTemplate {
     mempool_bytes: String,
     mempool_votes: usize,
     mempool_tickets: usize,
+    anonymity_set_dcr: String,
+    mixed_percent: String,
+    mixed_bar_pct: String,
+    mixed_utxo_count: u64,
+    mixed_ticket_dcr: String,
+    mixed_ticket_count: u64,
+    mixed_ticket_pool_pct: String,
+    latest_day_mix_volume_dcr: String,
+    latest_day_mix_txs: u64,
+    latest_day_split_txs: u64,
+    total_mix_txs: u64,
+    total_mixed_split_txs: u64,
+    total_mix_volume_dcr: String,
     blocks: Vec<BlockRow>,
     mempool_txs: Vec<MempoolRow>,
     top_countries: Vec<RankedCount>,
@@ -221,6 +262,13 @@ struct DashboardTemplate {
 
 pub async fn dashboard(State(state): State<AppState>) -> Response {
     let summary = state.store.chain_summary().unwrap_or_default();
+    let mix = state.store.mixing_summary().unwrap_or_default();
+    let latest_mix_day = state
+        .store
+        .latest_daily_mix_stats()
+        .ok()
+        .flatten()
+        .map_or_default(|(_, d)| d);
     let tip = summary.indexed_height;
 
     let mut blocks = Vec::new();
@@ -251,6 +299,8 @@ pub async fn dashboard(State(state): State<AppState>) -> Response {
             txid: t.txid.clone(),
             tx_kind_label: t.tx_kind_label,
             badge_class: kind_badge_from_api_name(t.tx_kind),
+            mix_badge_label: t.mix_kind_label,
+            mix_badge_class: mix_badge_from_api_name(t.mix_kind),
             out_dcr: fmt_dcr(t.total_out_atoms),
             fee_dcr: fmt_dcr(t.fee_atoms),
             size: t.size,
@@ -260,6 +310,9 @@ pub async fn dashboard(State(state): State<AppState>) -> Response {
 
     let net = state.crawler_snap.load();
     let top_countries: Vec<RankedCount> = net.summary.countries.iter().take(8).cloned().collect();
+    let mix_pct = mix.mixed_percent(summary.total_issued_atoms);
+    let ticket_pool_pct =
+        mixed_ticket_pool_percent(mix.mixed_ticket_count, summary.current_pool_size);
 
     render_html(&DashboardTemplate {
         chrome: state.chrome("Dashboard", "dashboard"),
@@ -279,6 +332,19 @@ pub async fn dashboard(State(state): State<AppState>) -> Response {
         mempool_bytes: fmt_int(mp.total_bytes as u64),
         mempool_votes: mp.vote_count,
         mempool_tickets: mp.ticket_count,
+        anonymity_set_dcr: fmt_dcr_short(mix.anonymity_set_atoms),
+        mixed_percent: fmt_float(mix_pct, 1),
+        mixed_bar_pct: format!("{:.1}", mix_pct.clamp(0.0, 100.0)),
+        mixed_utxo_count: mix.mixed_utxo_count,
+        mixed_ticket_dcr: fmt_dcr_short(mix.mixed_ticket_atoms),
+        mixed_ticket_count: mix.mixed_ticket_count,
+        mixed_ticket_pool_pct: fmt_float(ticket_pool_pct, 1),
+        latest_day_mix_volume_dcr: fmt_dcr_short(latest_mix_day.total_volume_atoms()),
+        latest_day_mix_txs: latest_mix_day.mix_tx_count,
+        latest_day_split_txs: latest_mix_day.mixed_split_tx_count,
+        total_mix_txs: mix.total_mix_txs,
+        total_mixed_split_txs: mix.total_mixed_split_txs,
+        total_mix_volume_dcr: fmt_dcr_short(mix.total_all_volume_atoms()),
         blocks,
         mempool_txs,
         top_countries,
@@ -357,6 +423,8 @@ struct BlockTxRow {
     txid_short: String,
     kind_label: &'static str,
     badge_class: &'static str,
+    mix_badge_label: Option<&'static str>,
+    mix_badge_class: &'static str,
     disapproved: bool,
     vin_count: usize,
     vout_count: usize,
@@ -436,6 +504,7 @@ pub async fn block_detail(State(state): State<AppState>, Path(id): Path<String>)
             .get_tx_locs(&all_txids)
             .unwrap_or_else(|_| vec![None; all_txids.len()]);
 
+        let block_sbits = meta.sbits;
         let build_rows = |txs: &[MsgTx],
                           txids: &[Hash],
                           locs: &[Option<dcrdata_db::TxLoc>],
@@ -450,6 +519,9 @@ pub async fn block_detail(State(state): State<AppState>, Path(id): Path<String>)
                         || classify_tx(tx, tree, idx as u32, treasury_active),
                         |l| l.tx_kind,
                     );
+                    let mix_info = (tree == 0 && kind == TxKind::Regular)
+                        .then(|| classify_mix_tx(tx, block_sbits))
+                        .flatten();
                     let txid_s = txid.to_string();
                     let out_atoms: u64 = tx
                         .tx_out
@@ -461,6 +533,9 @@ pub async fn block_detail(State(state): State<AppState>, Path(id): Path<String>)
                         txid: txid_s,
                         kind_label: kind.label(),
                         badge_class: tx_kind_badge_class(kind),
+                        mix_badge_label: mix_info.map(|m| m.kind.label()),
+                        mix_badge_class: mix_info
+                            .map_or("badge badge-teal", |m| mix_kind_badge_class(m.kind)),
                         disapproved: loc.as_ref().is_some_and(|l| l.disapproved),
                         vin_count: tx.tx_in.len(),
                         vout_count: tx.tx_out.len(),
@@ -552,6 +627,7 @@ pub async fn block_detail(State(state): State<AppState>, Path(id): Path<String>)
 struct MempoolTemplate {
     chrome: Chrome,
     tx_count: usize,
+    mix_tx_count: usize,
     total_bytes: String,
     total_fees: String,
     vote_count: usize,
@@ -569,6 +645,8 @@ pub async fn mempool_page(State(state): State<AppState>) -> Response {
             txid: t.txid.clone(),
             tx_kind_label: t.tx_kind_label,
             badge_class: kind_badge_from_api_name(t.tx_kind),
+            mix_badge_label: t.mix_kind_label,
+            mix_badge_class: mix_badge_from_api_name(t.mix_kind),
             out_dcr: fmt_dcr(t.total_out_atoms),
             fee_dcr: fmt_dcr(t.fee_atoms),
             size: t.size,
@@ -579,6 +657,7 @@ pub async fn mempool_page(State(state): State<AppState>) -> Response {
     render_html(&MempoolTemplate {
         chrome: state.chrome("Mempool", "mempool"),
         tx_count: mp.tx_count,
+        mix_tx_count: mp.mix_tx_count,
         total_bytes: fmt_int(mp.total_bytes as u64),
         total_fees: fmt_dcr(mp.total_fees_atoms),
         vote_count: mp.vote_count,
@@ -603,6 +682,7 @@ struct TxOutputRow {
     index: usize,
     value_dcr: String,
     script_kind: &'static str,
+    is_mixed: bool,
     address: Option<String>,
     spent_by: Option<String>,
     spent_by_short: Option<String>,
@@ -621,6 +701,11 @@ struct TxDetailTemplate {
     tree_label: &'static str,
     kind_label: &'static str,
     badge_class: &'static str,
+    mix_kind_label: Option<&'static str>,
+    mix_badge_class: &'static str,
+    mix_denom_dcr: Option<String>,
+    mix_count: Option<u32>,
+    mix_volume_dcr: Option<String>,
     disapproved: bool,
     version: u16,
     lock_time: u32,
@@ -646,10 +731,14 @@ pub async fn tx_detail(State(state): State<AppState>, Path(txid_str): Path<Strin
 
     let state_bg = state.clone();
     let Ok(loaded) = tokio::task::spawn_blocking(move || {
+        let summary = state_bg.store.chain_summary().unwrap_or_default();
         let loaded_tx = if let Ok(Some((loc, tx))) = state_bg.store.read_tx(&txid) {
             let bmeta = state_bg.store.get_block_meta(loc.height).ok().flatten();
             let bhash = bmeta.as_ref().map(|m| Hash(m.hash).to_string());
-            let btime = bmeta.map_or_else(|| "—".into(), |m| fmt_utc(u64::from(m.time)));
+            let btime = bmeta
+                .as_ref()
+                .map_or_else(|| "—".into(), |m| fmt_utc(u64::from(m.time)));
+            let sbits = bmeta.as_ref().map_or(0, |m| m.sbits);
             (
                 !loc.disapproved,
                 Some(loc.height),
@@ -661,6 +750,7 @@ pub async fn tx_detail(State(state): State<AppState>, Path(txid_str): Path<Strin
                 loc.total_in_atoms,
                 loc.total_out_atoms,
                 loc.fee_atoms,
+                sbits,
                 tx,
             )
         } else {
@@ -689,25 +779,33 @@ pub async fn tx_detail(State(state): State<AppState>, Path(txid_str): Path<Strin
                 entry.total_in_atoms,
                 entry.total_out_atoms,
                 entry.fee_atoms,
+                summary.current_sbits as i64,
                 entry.tx.clone(),
             )
         };
 
-        let tip = state_bg
-            .store
-            .chain_summary()
-            .ok()
-            .and_then(|s| s.indexed_height)
-            .unwrap_or(0);
+        let tip = summary.indexed_height.unwrap_or(0);
         let spent_outputs = if loaded_tx.0 {
             state_bg
                 .store
-                .get_spent_by_outputs(&txid, loaded_tx.10.tx_out.len() as u32)
+                .get_spent_by_outputs(&txid, loaded_tx.11.tx_out.len() as u32)
                 .unwrap_or_default()
         } else {
             Vec::new()
         };
-        Some((loaded_tx, tip, spent_outputs))
+        let mixed_flags: Vec<bool> = if loaded_tx.0 {
+            (0..loaded_tx.11.tx_out.len())
+                .map(|vout| {
+                    state_bg
+                        .store
+                        .is_mixed_utxo(&txid, vout as u32)
+                        .unwrap_or(false)
+                })
+                .collect()
+        } else {
+            vec![false; loaded_tx.11.tx_out.len()]
+        };
+        Some((loaded_tx, tip, spent_outputs, mixed_flags))
     })
     .await
     else {
@@ -726,10 +824,12 @@ pub async fn tx_detail(State(state): State<AppState>, Path(txid_str): Path<Strin
             total_in,
             total_out,
             fee,
+            sbits,
             tx,
         ),
         tip,
         spent_outputs,
+        mixed_flags,
     )) = loaded
     else {
         return not_found(
@@ -738,6 +838,10 @@ pub async fn tx_detail(State(state): State<AppState>, Path(txid_str): Path<Strin
             format!("No confirmed or mempool transaction found for {txid}."),
         );
     };
+
+    let mix_info = (tree_label == "Regular" && kind == TxKind::Regular)
+        .then(|| classify_mix_tx(&tx, sbits))
+        .flatten();
 
     let confirmations = if confirmed {
         block_height.map_or(0, |h| tip.saturating_sub(h).saturating_add(1))
@@ -788,10 +892,14 @@ pub async fn tx_detail(State(state): State<AppState>, Path(txid_str): Path<Strin
                 .get(idx)
                 .and_then(|entry| entry.map(|(stx, _)| stx.to_string()));
             let spent_by_short = spent.as_deref().map(short_hash);
+            let val_atoms = out.value.max(0) as u64;
+            let is_mixed = mixed_flags.get(idx).copied().unwrap_or(false)
+                || mix_info.is_some_and(|m| val_atoms == m.denom_atoms);
             TxOutputRow {
                 index: idx,
-                value_dcr: fmt_dcr(out.value.max(0) as u64),
+                value_dcr: fmt_dcr(val_atoms),
                 script_kind: script_kind_label(script_kind),
+                is_mixed,
                 address,
                 spent_by: spent,
                 spent_by_short,
@@ -820,6 +928,11 @@ pub async fn tx_detail(State(state): State<AppState>, Path(txid_str): Path<Strin
         tree_label,
         kind_label: kind.label(),
         badge_class: tx_kind_badge_class(kind),
+        mix_kind_label: mix_info.map(|m| m.kind.label()),
+        mix_badge_class: mix_info.map_or("badge badge-teal", |m| mix_kind_badge_class(m.kind)),
+        mix_denom_dcr: mix_info.map(|m| fmt_dcr(m.denom_atoms)),
+        mix_count: mix_info.map(|m| m.mix_count),
+        mix_volume_dcr: mix_info.map(|m| fmt_dcr(m.mixed_volume_atoms())),
         disapproved,
         version: tx.version,
         lock_time: tx.lock_time,
@@ -1110,6 +1223,226 @@ pub async fn staking_page(State(state): State<AppState>) -> Response {
         ticket_maturity: params.ticket_maturity,
         ticket_expiry: params.ticket_expiry,
         recent_blocks,
+    })
+}
+
+// ── Privacy & StakeShuffle Mixing (/privacy) ─────────────────────────────────
+
+struct MixDenomRow {
+    denom_dcr: String,
+    exponent: u8,
+    tx_count: u64,
+    output_count: u64,
+    volume_dcr: String,
+    share_pct: String,
+    bar_pct: String,
+}
+
+struct MixEventRow {
+    height: u32,
+    txid: String,
+    txid_short: String,
+    kind_label: &'static str,
+    badge_class: &'static str,
+    denom_dcr: String,
+    mix_count: u32,
+    volume_dcr: String,
+    vin_count: u32,
+    vout_count: u32,
+    fee_dcr: String,
+    time_utc: String,
+}
+
+#[derive(Template)]
+#[template(path = "privacy.html")]
+struct PrivacyTemplate {
+    chrome: Chrome,
+    anonymity_set_dcr: String,
+    total_issued_dcr: String,
+    mixed_percent: String,
+    mixed_bar_pct: String,
+    mixed_ticket_dcr: String,
+    mixed_ticket_count: u64,
+    pool_size: u32,
+    mixed_ticket_pool_pct: String,
+    mixed_utxo_count: u64,
+    total_mix_txs: u64,
+    total_mix_volume_dcr: String,
+    total_mix_outputs: u64,
+    total_mixed_split_txs: u64,
+    total_split_volume_dcr: String,
+    total_split_outputs: u64,
+    latest_day_volume_dcr: String,
+    latest_day_mix_txs: u64,
+    latest_day_split_txs: u64,
+    latest_day_outputs: u64,
+    mix_day_count: usize,
+    first_mix_height: Option<u32>,
+    last_mix_height: Option<u32>,
+    charts: Vec<ChartCard>,
+    denominations: Vec<MixDenomRow>,
+    recent_events: Vec<MixEventRow>,
+}
+
+enum PrivacyChartFmt {
+    Dcr,
+    Pct,
+    Int,
+}
+
+#[allow(clippy::cast_precision_loss)]
+pub async fn privacy_page(State(state): State<AppState>) -> Response {
+    let summary = state.store.chain_summary().unwrap_or_default();
+    let mix = state.store.mixing_summary().unwrap_or_default();
+    let daily = state.store.list_daily_mix_stats().unwrap_or_default();
+    let recent_raw = state.store.list_mix_events(50).unwrap_or_default();
+
+    let mix_pct = mix.mixed_percent(summary.total_issued_atoms);
+    let ticket_pool_pct =
+        mixed_ticket_pool_percent(mix.mixed_ticket_count, summary.current_pool_size);
+    let latest_day = daily.last().map_or_default(|(_, d)| *d);
+
+    let mut charts = Vec::new();
+    if !daily.is_empty() {
+        let anon_vals: Vec<f64> = daily
+            .iter()
+            .map(|(_, d)| (d.end_anonymity_set_atoms as f64) / 1e8)
+            .collect();
+        let pct_vals: Vec<f64> = daily.iter().map(|(_, d)| d.end_mixed_percent()).collect();
+        let vol_vals: Vec<f64> = daily
+            .iter()
+            .map(|(_, d)| (d.total_volume_atoms() as f64) / 1e8)
+            .collect();
+        let tx_vals: Vec<f64> = daily
+            .iter()
+            .map(|(_, d)| d.total_tx_count() as f64)
+            .collect();
+
+        let specs: [(&'static str, &'static str, Vec<f64>, PrivacyChartFmt); 4] = [
+            (
+                "Anonymity Set (Mixed Supply, DCR)",
+                "#2ed6a1",
+                anon_vals,
+                PrivacyChartFmt::Dcr,
+            ),
+            (
+                "Mixed Supply Share (%)",
+                "#36c5e0",
+                pct_vals,
+                PrivacyChartFmt::Pct,
+            ),
+            (
+                "Daily Mixed Volume (DCR)",
+                "#5ba8ff",
+                vol_vals,
+                PrivacyChartFmt::Dcr,
+            ),
+            (
+                "Daily Mixing Transactions",
+                "#9b8cff",
+                tx_vals,
+                PrivacyChartFmt::Int,
+            ),
+        ];
+
+        for (title, color, vals, kind) in specs {
+            let (line_pts, area_pts, min_v, max_v) = build_svg_series(&vals, 600.0, 220.0);
+            let latest = vals.last().copied().unwrap_or(0.0);
+            let fmt = |v: f64| match kind {
+                PrivacyChartFmt::Dcr => fmt_float(v, 2),
+                PrivacyChartFmt::Pct => format!("{}%", fmt_float(v, 1)),
+                PrivacyChartFmt::Int => fmt_int(v.max(0.0) as u64),
+            };
+            charts.push(ChartCard {
+                title,
+                color,
+                line_pts,
+                area_pts,
+                min_fmt: fmt(min_v),
+                max_fmt: fmt(max_v),
+                latest_fmt: fmt(latest),
+            });
+        }
+    }
+
+    let denom_volumes: [u64; 10] =
+        std::array::from_fn(|i| CSPP_DENOMINATIONS[i].saturating_mul(mix.denom_output_counts[i]));
+    let max_denom_vol = denom_volumes.iter().copied().max().unwrap_or(0);
+    let total_cspp_vol = mix.total_mix_volume_atoms;
+
+    let denominations: Vec<MixDenomRow> = (0..CSPP_DENOMINATIONS.len())
+        .map(|i| {
+            let vol = denom_volumes[i];
+            let share = if total_cspp_vol > 0 {
+                (vol as f64 / total_cspp_vol as f64) * 100.0
+            } else {
+                0.0
+            };
+            let rel = if max_denom_vol > 0 {
+                (vol as f64 / max_denom_vol as f64) * 100.0
+            } else {
+                0.0
+            };
+            MixDenomRow {
+                denom_dcr: fmt_dcr(CSPP_DENOMINATIONS[i]),
+                exponent: CSPP_DENOM_EXPONENTS[i],
+                tx_count: mix.denom_tx_counts[i],
+                output_count: mix.denom_output_counts[i],
+                volume_dcr: fmt_dcr_short(vol),
+                share_pct: fmt_float(share, 1),
+                bar_pct: format!("{:.1}", rel.clamp(0.0, 100.0)),
+            }
+        })
+        .collect();
+
+    let recent_events: Vec<MixEventRow> = recent_raw
+        .into_iter()
+        .map(|ev| {
+            let txid = Hash(ev.txid).to_string();
+            MixEventRow {
+                height: ev.height,
+                txid_short: short_hash(&txid),
+                txid,
+                kind_label: ev.kind.label(),
+                badge_class: mix_kind_badge_class(ev.kind),
+                denom_dcr: fmt_dcr(ev.denom_atoms),
+                mix_count: ev.mix_count,
+                volume_dcr: fmt_dcr_short(ev.mixed_volume_atoms()),
+                vin_count: ev.vin_count,
+                vout_count: ev.vout_count,
+                fee_dcr: fmt_dcr(ev.fee_atoms),
+                time_utc: fmt_utc(u64::from(ev.time)),
+            }
+        })
+        .collect();
+
+    render_html(&PrivacyTemplate {
+        chrome: state.chrome("Privacy & StakeShuffle", "privacy"),
+        anonymity_set_dcr: fmt_dcr_short(mix.anonymity_set_atoms),
+        total_issued_dcr: fmt_dcr_short(summary.total_issued_atoms),
+        mixed_percent: fmt_float(mix_pct, 1),
+        mixed_bar_pct: format!("{:.1}", mix_pct.clamp(0.0, 100.0)),
+        mixed_ticket_dcr: fmt_dcr_short(mix.mixed_ticket_atoms),
+        mixed_ticket_count: mix.mixed_ticket_count,
+        pool_size: summary.current_pool_size,
+        mixed_ticket_pool_pct: fmt_float(ticket_pool_pct, 1),
+        mixed_utxo_count: mix.mixed_utxo_count,
+        total_mix_txs: mix.total_mix_txs,
+        total_mix_volume_dcr: fmt_dcr_short(mix.total_mix_volume_atoms),
+        total_mix_outputs: mix.total_mix_outputs,
+        total_mixed_split_txs: mix.total_mixed_split_txs,
+        total_split_volume_dcr: fmt_dcr_short(mix.total_split_volume_atoms),
+        total_split_outputs: mix.total_split_outputs,
+        latest_day_volume_dcr: fmt_dcr_short(latest_day.total_volume_atoms()),
+        latest_day_mix_txs: latest_day.mix_tx_count,
+        latest_day_split_txs: latest_day.mixed_split_tx_count,
+        latest_day_outputs: latest_day.total_outputs(),
+        mix_day_count: daily.len(),
+        first_mix_height: mix.first_mix_height,
+        last_mix_height: mix.last_mix_height,
+        charts,
+        denominations,
+        recent_events,
     })
 }
 
@@ -1449,6 +1782,35 @@ pub async fn charts_page(State(state): State<AppState>) -> Response {
                 min_fmt: fmt(min_v),
                 max_fmt: fmt(max_v),
                 latest_fmt: fmt(latest),
+            });
+        }
+    }
+
+    let daily_mix = state.store.list_daily_mix_stats().unwrap_or_default();
+    if !daily_mix.is_empty() {
+        let anon_vals: Vec<f64> = daily_mix
+            .iter()
+            .map(|(_, d)| (d.end_anonymity_set_atoms as f64) / 1e8)
+            .collect();
+        let mix_vol_vals: Vec<f64> = daily_mix
+            .iter()
+            .map(|(_, d)| (d.total_volume_atoms() as f64) / 1e8)
+            .collect();
+
+        for (title, color, vals) in [
+            ("Anonymity Set (Mixed Supply, DCR)", "#2ed6a1", anon_vals),
+            ("Daily Mixed Volume (DCR)", "#f2b450", mix_vol_vals),
+        ] {
+            let (line_pts, area_pts, min_v, max_v) = build_svg_series(&vals, 600.0, 220.0);
+            let latest = vals.last().copied().unwrap_or(0.0);
+            charts.push(ChartCard {
+                title,
+                color,
+                line_pts,
+                area_pts,
+                min_fmt: fmt_float(min_v, 2),
+                max_fmt: fmt_float(max_v, 2),
+                latest_fmt: fmt_float(latest, 2),
             });
         }
     }
