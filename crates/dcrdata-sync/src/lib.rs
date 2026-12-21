@@ -2635,4 +2635,131 @@ mod tests {
         );
         assert!(mp_orph.contains(&full_child.tx_hash()));
     }
+
+    #[tokio::test]
+    async fn live_peer_worker_rotates_away_from_silent_peer_ignoring_pings() {
+        use dcroxide_wire::{MsgVersion, NetAddress, PROTOCOL_VERSION, ServiceFlag};
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let dir = tempdir().unwrap();
+        let network = DcrNetwork::Simnet;
+        let net = network.currency_net();
+        let store = Arc::new(ChainStore::open(dir.path(), network, 8 * 1024 * 1024).unwrap());
+        ensure_genesis_block(&store).unwrap();
+
+        // Peer A: completes handshake and receives initial MemPool, then reads all Ping frames
+        // silently without ever sending Pong or any other P2P frame.
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let (a_ready_tx, a_ready_rx) = tokio::sync::oneshot::channel();
+        let peer_a_task = tokio::spawn(async move {
+            let (mut sock, _) = listener_a.accept().await.unwrap();
+            let Some(Message::Version(v)) = read_wire_msg(&mut sock, net).await else {
+                return;
+            };
+            write_wire_msg(
+                &mut sock,
+                &Message::Version(MsgVersion {
+                    protocol_version: PROTOCOL_VERSION as i32,
+                    services: ServiceFlag::NODE_NETWORK,
+                    timestamp: v.timestamp,
+                    addr_you: NetAddress::default(),
+                    addr_me: NetAddress::default(),
+                    nonce: v.nonce.wrapping_add(1),
+                    user_agent: "/silent:1.0/".into(),
+                    last_block: 0,
+                    disable_relay_tx: false,
+                }),
+                net,
+            )
+            .await;
+            write_wire_msg(&mut sock, &Message::VerAck, net).await;
+            while let Some(msg) = read_wire_msg(&mut sock, net).await {
+                if matches!(msg, Message::MemPool) {
+                    let _ = a_ready_tx.send(());
+                    break;
+                }
+            }
+            let mut sink = [0u8; 256];
+            while let Ok(n) = sock.read(&mut sink).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+
+        // Peer B: healthy fallback peer that signals as soon as the worker rotates to it.
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let (b_connected_tx, b_connected_rx) = tokio::sync::oneshot::channel();
+        let peer_b_task = tokio::spawn(async move {
+            let (mut sock, _) = listener_b.accept().await.unwrap();
+            let Some(Message::Version(v)) = read_wire_msg(&mut sock, net).await else {
+                return;
+            };
+            write_wire_msg(
+                &mut sock,
+                &Message::Version(MsgVersion {
+                    protocol_version: PROTOCOL_VERSION as i32,
+                    services: ServiceFlag::NODE_NETWORK,
+                    timestamp: v.timestamp,
+                    addr_you: NetAddress::default(),
+                    addr_me: NetAddress::default(),
+                    nonce: v.nonce.wrapping_add(2),
+                    user_agent: "/healthy:1.0/".into(),
+                    last_block: 0,
+                    disable_relay_tx: false,
+                }),
+                net,
+            )
+            .await;
+            write_wire_msg(&mut sock, &Message::VerAck, net).await;
+            while let Some(msg) = read_wire_msg(&mut sock, net).await {
+                if matches!(msg, Message::MemPool) {
+                    let _ = b_connected_tx.send(());
+                    break;
+                }
+            }
+        });
+
+        let mempool = Arc::new(Mempool::new());
+        let broadcaster = Arc::new(TxBroadcaster::new());
+        let (events_tx, _) = broadcast::channel(16);
+        let (tip_tx, _tip_rx) = watch::channel(0u64);
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        let cfg = LivePeerPoolConfig {
+            peer_count: 1,
+            explicit_peers: vec![addr_a, addr_b],
+            discover_seeds: false,
+            connect_timeout: Duration::from_secs(3),
+        };
+        let pool_handle = tokio::spawn(crate::live::run_live_peer_pool_with_ping_interval(
+            cfg,
+            Duration::from_millis(50),
+            store,
+            mempool,
+            broadcaster,
+            events_tx,
+            tip_tx,
+            stop_rx,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(2), a_ready_rx)
+            .await
+            .expect("worker failed connecting to initial peer A")
+            .unwrap();
+
+        let rotated = tokio::time::timeout(Duration::from_secs(2), b_connected_rx).await;
+        let _ = stop_tx.send(true);
+        peer_a_task.abort();
+        peer_b_task.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(1), pool_handle).await;
+
+        assert!(
+            rotated.is_ok(),
+            "live peer worker remained stuck on silent peer A ignoring Pings instead of rotating to peer B"
+        );
+    }
 }

@@ -341,12 +341,39 @@ async fn select_and_connect_peer(
     None
 }
 
+/// Default interval between outbound `Ping` frames on live P2P listener sockets.
+const DEFAULT_LIVE_PING_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Runs a pool of long-lived Decred P2P listeners that rotate across candidate peers on failure,
 /// avoid duplicate connections, ingest live mempool transactions, wake sync on new blocks,
 /// and relay user-submitted raw transactions.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_live_peer_pool(
     cfg: LivePeerPoolConfig,
+    store: Arc<ChainStore>,
+    mempool: Arc<Mempool>,
+    broadcaster: Arc<TxBroadcaster>,
+    events_tx: broadcast::Sender<LiveEvent>,
+    tip_notify: watch::Sender<u64>,
+    shutdown: watch::Receiver<bool>,
+) {
+    run_live_peer_pool_with_ping_interval(
+        cfg,
+        DEFAULT_LIVE_PING_INTERVAL,
+        store,
+        mempool,
+        broadcaster,
+        events_tx,
+        tip_notify,
+        shutdown,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_live_peer_pool_with_ping_interval(
+    cfg: LivePeerPoolConfig,
+    ping_period: Duration,
     store: Arc<ChainStore>,
     mempool: Arc<Mempool>,
     broadcaster: Arc<TxBroadcaster>,
@@ -373,6 +400,7 @@ pub async fn run_live_peer_pool(
             worker_id,
             worker_candidates,
             cfg.clone(),
+            ping_period,
             Arc::clone(&active_peers),
             Arc::clone(&store),
             Arc::clone(&mempool),
@@ -409,6 +437,7 @@ pub async fn run_live_peer(
         0,
         vec![addr],
         cfg,
+        DEFAULT_LIVE_PING_INTERVAL,
         active_peers,
         store,
         mempool,
@@ -436,6 +465,7 @@ async fn run_live_peer_worker(
     worker_id: usize,
     mut candidates: Vec<SocketAddr>,
     cfg: LivePeerPoolConfig,
+    ping_period: Duration,
     active_peers: Arc<StdMutex<HashSet<SocketAddr>>>,
     store: Arc<ChainStore>,
     mempool: Arc<Mempool>,
@@ -521,7 +551,9 @@ async fn run_live_peer_worker(
         peer.set_timeout(Duration::from_secs(10));
         let mut work_budget = PeerWorkBudget::new();
         let mut ping_nonce: u64 = 1;
-        let ping_period = Duration::from_secs(60);
+        let ping_period = ping_period.max(Duration::from_millis(10));
+        let liveness_deadline = ping_period.saturating_mul(2);
+        let mut last_rx = tokio::time::Instant::now();
         let mut ping_interval =
             tokio::time::interval_at(tokio::time::Instant::now() + ping_period, ping_period);
         ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -556,6 +588,10 @@ async fn run_live_peer_worker(
                     }
                 }
                 _ = ping_interval.tick() => {
+                    if last_rx.elapsed() >= liveness_deadline {
+                        debug!("live peer {addr} ping timed out without inbound frames; rotating");
+                        break;
+                    }
                     ping_nonce = ping_nonce.wrapping_add(1);
                     if peer
                         .send(&Message::Ping(MsgPing { nonce: ping_nonce }))
@@ -568,6 +604,7 @@ async fn run_live_peer_worker(
                 msg_res = peer.recv_raw() => {
                     match msg_res {
                         Ok(msg) => {
+                            last_rx = tokio::time::Instant::now();
                             ping_interval.reset();
                             match msg {
                                 Message::Inv(inv) => {
