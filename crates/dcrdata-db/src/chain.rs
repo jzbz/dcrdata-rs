@@ -232,6 +232,10 @@ const MIX_EVENTS: TableDefinition<(u32, u32), &[u8]> = TableDefinition::new("mix
 const MIX_DAILY: TableDefinition<u32, &[u8]> = TableDefinition::new("mix_daily");
 /// Additive rolling per-height mixing undo records: `height -> BlockMixUndo`.
 const MIX_UNDO: TableDefinition<u32, &[u8]> = TableDefinition::new("mix_undo");
+/// Additive archive of active disapproved regular transaction locations:
+/// `(txid, height) -> TxLoc` (`disapproved: true`).
+const DISAPPROVED_TX_LOCS: TableDefinition<OutPointKey<'_>, &[u8]> =
+    TableDefinition::new("disapproved_tx_locs");
 
 fn pack_block_txids(reg: &[[u8; 32]], stk: &[[u8; 32]]) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + (reg.len() + stk.len()) * 32);
@@ -476,6 +480,7 @@ impl ChainStore {
             let _ = txn.open_table(MIX_EVENTS)?;
             let _ = txn.open_table(MIX_DAILY)?;
             let _ = txn.open_table(MIX_UNDO)?;
+            let _ = txn.open_table(DISAPPROVED_TX_LOCS)?;
 
             let existing_ver = meta
                 .get(META_KEY_SCHEMA)?
@@ -1265,6 +1270,10 @@ impl ChainStore {
                     }
                 }
 
+                if !overlay.disapproved_tx_locs.entries.is_empty() {
+                    let mut disapproved_tx_locs_tbl = txn.open_table(DISAPPROVED_TX_LOCS)?;
+                    overlay.take_and_flush_disapproved_tx_locs(&mut disapproved_tx_locs_tbl)?;
+                }
                 overlay.flush(
                     &mut blocks_tbl,
                     &mut hash_tbl,
@@ -1346,6 +1355,7 @@ impl ChainStore {
             let mut mix_events_tbl = txn.open_table(MIX_EVENTS)?;
             let mut mix_daily_tbl = txn.open_table(MIX_DAILY)?;
             let mut mix_undo_tbl = txn.open_table(MIX_UNDO)?;
+            let mut disapproved_tx_locs_tbl = txn.open_table(DISAPPROVED_TX_LOCS)?;
 
             let mut summary: ChainSummary = meta_tbl
                 .get(META_KEY_SUMMARY)?
@@ -1372,6 +1382,7 @@ impl ChainStore {
 
             let mut overlay = BatchOverlay::default();
             let mut legacy_sbss_addrs: HashSet<AddrKey> = HashSet::new();
+            let mut rolled_back_reg_txids: HashSet<[u8; 32]> = HashSet::new();
 
             for h in ((target_height + 1)..=current_tip).rev() {
                 let Some(undo) = overlay.undo_log.remove_returning(h, |k| {
@@ -1382,6 +1393,7 @@ impl ChainStore {
                         "missing undo_log entry at height {h} (rollback exceeds MAX_UNDO_DEPTH={MAX_UNDO_DEPTH})"
                     )));
                 };
+                rolled_back_reg_txids.extend(undo.regular_undo.created_txids.iter().copied());
 
                 if let Some(sbss_txid) = sbss_violation_txid(self.network, h) {
                     let spent_sbss_addr =
@@ -1569,6 +1581,9 @@ impl ChainStore {
                             .iter()
                             .map(|tx| *tx.tx_hash().as_bytes())
                             .collect();
+                        for &txid in &reg_txids {
+                            overlay.disapproved_tx_locs.remove_blind((txid, parent_h));
+                        }
                         let (
                             restored_reg_undo,
                             restored_reg_mix_undo,
@@ -1680,6 +1695,7 @@ impl ChainStore {
                         "missing block at rollback target height {target_height}"
                     ))
                 })?;
+            overlay.take_and_flush_disapproved_tx_locs(&mut disapproved_tx_locs_tbl)?;
             overlay.flush(
                 &mut blocks_tbl,
                 &mut hash_tbl,
@@ -1700,6 +1716,22 @@ impl ChainStore {
                 &mut mix_daily_tbl,
                 &mut mix_undo_tbl,
             )?;
+
+            for txid in rolled_back_reg_txids {
+                if tx_loc_tbl.get(txid.as_slice())?.is_none() {
+                    let restored_bytes = {
+                        let mut range = disapproved_tx_locs_tbl
+                            .range((txid.as_slice(), 0u32)..=(txid.as_slice(), target_height))?;
+                        range
+                            .next_back()
+                            .transpose()?
+                            .map(|(_, v)| v.value().to_vec())
+                    };
+                    if let Some(raw_loc) = restored_bytes {
+                        tx_loc_tbl.insert(txid.as_slice(), raw_loc.as_slice())?;
+                    }
+                }
+            }
 
             for ak in legacy_sbss_addrs {
                 let ak_bytes = ak.as_bytes().as_slice();
@@ -3262,6 +3294,19 @@ impl ChainStore {
             }
             out.insert("mix_undo", rows);
         }
+        {
+            let tbl = txn.open_table(DISAPPROVED_TX_LOCS)?;
+            let mut rows = Vec::new();
+            for item in tbl.iter()? {
+                let (k, v) = item?;
+                let (txid, h) = k.value();
+                let mut kb = Vec::with_capacity(txid.len() + 4);
+                kb.extend_from_slice(txid);
+                kb.extend_from_slice(&h.to_be_bytes());
+                rows.push((kb, v.value().to_vec()));
+            }
+            out.insert("disapproved_tx_locs", rows);
+        }
 
         Ok(out)
     }
@@ -3514,6 +3559,7 @@ struct BatchOverlay {
     mix_events: StagedTable<(u32, u32), MixEvent>,
     mix_daily: StagedTable<u32, DailyMixStats>,
     mix_undo: StagedTable<u32, BlockMixUndo>,
+    disapproved_tx_locs: StagedTable<([u8; 32], u32), TxLoc>,
 }
 
 impl BatchOverlay {
@@ -3552,6 +3598,29 @@ impl BatchOverlay {
             .entry(ak)
             .and_modify(|m| m.push(step))
             .or_insert_with(|| AddrMutations::new(step));
+    }
+
+    fn take_and_flush_disapproved_tx_locs(
+        &mut self,
+        tbl: &mut Table<OutPointKey<'_>, &[u8]>,
+    ) -> Result<()> {
+        let entries = std::mem::take(&mut self.disapproved_tx_locs.entries);
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut scratch = Vec::with_capacity(128);
+        for ((txid, h), state) in entries {
+            match state {
+                EntryState::FreshInsert(v) | EntryState::DirtyUpdate(v) => {
+                    tbl.insert((txid.as_slice(), h), encode_into(&v, &mut scratch)?)?;
+                }
+                EntryState::DirtyDelete => {
+                    tbl.remove((txid.as_slice(), h))?;
+                }
+                EntryState::Absent | EntryState::Clean(_) => {}
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4751,6 +4820,9 @@ fn undo_tree_changes(
                 .cloned();
             if let Some(mut loc) = existing {
                 loc.disapproved = true;
+                overlay
+                    .disapproved_tx_locs
+                    .insert_any((txid, height), loc.clone());
                 overlay.tx_loc.insert_any(txid, loc);
             }
         } else {

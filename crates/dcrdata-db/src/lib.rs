@@ -1872,4 +1872,129 @@ mod tests {
         );
         assert_eq!(store.mixing_backfilled_height().unwrap(), Some(1));
     }
+
+    #[test]
+    fn rollback_of_remined_tx_restores_earlier_disapproved_tx_loc() {
+        let net = DcrNetwork::Simnet;
+        let genesis = net.params().genesis_block.clone();
+        let alice = [0xa1; 20];
+        let bob = [0xb2; 20];
+
+        // Block 1 funds `cb1:1` (remains approved forever).
+        let cb1 = make_coinbase(1, p2pkh_script(alice), 50_0000_0000);
+        let cb1_id = cb1.tx_hash();
+        let blk1 = make_block(&genesis, 1, 1_700_000_000, 0x0001, vec![cb1], vec![]);
+
+        // Block 2 mines regular tx `tx_t` spending `cb1:1`.
+        let mut cb2 = make_coinbase(2, p2pkh_script(alice), 50_0000_0000);
+        cb2.lock_time = 2;
+        let tx_t = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: cb1_id,
+                    index: 1,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 50_0000_0000,
+                block_height: 1,
+                block_index: 0,
+                signature_script: vec![0x51],
+            }],
+            tx_out: vec![TxOut {
+                value: 49_9900_0000,
+                version: 0,
+                pk_script: p2pkh_script(bob),
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let tx_t_id = tx_t.tx_hash();
+        let blk2 = make_block(
+            &blk1,
+            2,
+            1_700_000_300,
+            0x0001,
+            vec![cb2, tx_t.clone()],
+            vec![],
+        );
+
+        // Block 3 disapproves Block 2's regular tree (`vote_bits = 0x0000`).
+        let mut cb3 = make_coinbase(3, p2pkh_script(alice), 50_0000_0000);
+        cb3.lock_time = 3;
+        let blk3 = make_block(&blk2, 3, 1_700_000_600, 0x0000, vec![cb3], vec![]);
+
+        // Block 4 re-mines `tx_t` (`vote_bits = 0x0001`).
+        let mut cb4 = make_coinbase(4, p2pkh_script(alice), 50_0000_0000);
+        cb4.lock_time = 4;
+        let blk4 = make_block(&blk3, 4, 1_700_000_900, 0x0001, vec![cb4, tx_t], vec![]);
+
+        let dir_single = tempdir().unwrap();
+        let store_single = ChainStore::open(dir_single.path(), net, 8 * 1024 * 1024).unwrap();
+        for (h, blk) in [
+            (0, &genesis),
+            (1, &blk1),
+            (2, &blk2),
+            (3, &blk3),
+            (4, &blk4),
+        ] {
+            store_single.connect_blocks_batch(&[(h, blk)]).unwrap();
+        }
+
+        let dir_batch = tempdir().unwrap();
+        let store_batch = ChainStore::open(dir_batch.path(), net, 8 * 1024 * 1024).unwrap();
+        store_batch
+            .connect_blocks_batch(&[
+                (0, &genesis),
+                (1, &blk1),
+                (2, &blk2),
+                (3, &blk3),
+                (4, &blk4),
+            ])
+            .unwrap();
+
+        assert_eq!(
+            store_batch.debug_dump_all_tables().unwrap(),
+            store_single.debug_dump_all_tables().unwrap()
+        );
+        let loc_at_4 = store_single.get_tx_loc(&tx_t_id).unwrap().unwrap();
+        assert_eq!((loc_at_4.height, loc_at_4.disapproved), (4, false));
+
+        // Rolling back Block 4 to height 3 must restore `{ height: 2, disapproved: true }`.
+        store_single.rollback_to_height(3).unwrap();
+        store_batch.rollback_to_height(3).unwrap();
+        let loc_at_3 = store_single
+            .get_tx_loc(&tx_t_id)
+            .unwrap()
+            .expect("rolling back re-mining block 4 must restore block 2 disapproved TxLoc");
+        assert_eq!(loc_at_3.height, 2);
+        assert_eq!(loc_at_3.tx_index, 1);
+        assert!(loc_at_3.disapproved);
+        assert!(store_single.read_tx(&tx_t_id).unwrap().is_some());
+        assert_eq!(
+            store_batch.debug_dump_all_tables().unwrap(),
+            store_single.debug_dump_all_tables().unwrap()
+        );
+
+        // Rolling back Block 3 to height 2 reconnects Block 2 as approved.
+        store_single.rollback_to_height(2).unwrap();
+        store_batch.rollback_to_height(2).unwrap();
+        let loc_at_2 = store_single.get_tx_loc(&tx_t_id).unwrap().unwrap();
+        assert_eq!((loc_at_2.height, loc_at_2.disapproved), (2, false));
+        assert_eq!(
+            store_batch.debug_dump_all_tables().unwrap(),
+            store_single.debug_dump_all_tables().unwrap()
+        );
+
+        // Rolling back to height 0 removes `tx_t` completely.
+        store_single.rollback_to_height(0).unwrap();
+        store_batch.rollback_to_height(0).unwrap();
+        assert_eq!(store_single.get_tx_loc(&tx_t_id).unwrap(), None);
+        assert_eq!(
+            store_batch.debug_dump_all_tables().unwrap(),
+            store_single.debug_dump_all_tables().unwrap()
+        );
+    }
 }
