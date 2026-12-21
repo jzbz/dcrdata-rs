@@ -2166,4 +2166,473 @@ mod tests {
             "expected protocol failure on unexpected block flood, got: {err}"
         );
     }
+
+    #[test]
+    fn mempool_enforces_ticket_spend_rules_vote_output_bounds_and_full_serialization() {
+        use dcroxide_txscript::sign::{SignatureType, signature_script};
+        use dcroxide_txscript::stdaddr::hash160;
+        use dcroxide_txscript::{
+            OP_CHECKSIG, OP_DATA_20, OP_DUP, OP_EQUALVERIFY, OP_HASH160, OP_RETURN, OP_SSGEN,
+            OP_SSRTX, OP_SSTX, OP_SSTXCHANGE, SIG_HASH_ALL, ScriptBuilder,
+        };
+        use dcroxide_wire::{TX_TREE_REGULAR, TX_TREE_STAKE, TxSerializeType};
+
+        let dir = tempdir().unwrap();
+        let network = DcrNetwork::Simnet;
+        let store = ChainStore::open(dir.path(), network, 8 * 1024 * 1024).unwrap();
+        let (cb1_txid, blk1) = seed_confirmed_utxos(&store, &[50_0000_0000]);
+
+        let priv_bytes = [0x55u8; 32];
+        let pub_compressed = dcroxide_dcrec::secp256k1::PrivateKey::from_bytes(&priv_bytes)
+            .unwrap()
+            .public_key()
+            .serialize_compressed();
+        let owner_hash = hash160(&pub_compressed);
+        let p2pkh = {
+            let mut s = vec![OP_DUP, OP_HASH160, OP_DATA_20];
+            s.extend_from_slice(&owner_hash);
+            s.extend_from_slice(&[OP_EQUALVERIFY, OP_CHECKSIG]);
+            s
+        };
+        let stake_p2pkh = |tag: u8| {
+            let mut s = Vec::with_capacity(26);
+            s.push(tag);
+            s.extend_from_slice(&p2pkh);
+            s
+        };
+
+        let ticket_price = 10_0000_0000i64;
+        let change_val = 5_0000_0000i64;
+        let sstx_pk = stake_p2pkh(OP_SSTX);
+        let sstxchange_pk = stake_p2pkh(OP_SSTXCHANGE);
+
+        // Block 2: connect a confirmed Ticket (`SStx`) in the stake tree at height 2.
+        let mut commit_data = Vec::with_capacity(30);
+        commit_data.extend_from_slice(&owner_hash);
+        commit_data.extend_from_slice(&(ticket_price as u64).to_le_bytes());
+        commit_data.extend_from_slice(&0u16.to_le_bytes());
+        let commit_script = ScriptBuilder::new()
+            .add_op(OP_RETURN)
+            .add_data(&commit_data)
+            .script()
+            .unwrap();
+
+        let cb2 = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: dcroxide_stake::TX_VERSION_TREASURY,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash::ZERO,
+                    index: u32::MAX,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 30_0000_0000,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: vec![0x01, 0x02, 0x03, 0x04],
+            }],
+            tx_out: vec![TxOut {
+                value: 30_0000_0000,
+                version: 0,
+                pk_script: p2pkh.clone(),
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let ticket_tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: cb1_txid,
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 50_0000_0000,
+                block_height: 1,
+                block_index: 0,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![
+                TxOut {
+                    value: ticket_price,
+                    version: 0,
+                    pk_script: sstx_pk.clone(),
+                },
+                TxOut {
+                    value: 0,
+                    version: 0,
+                    pk_script: commit_script,
+                },
+                TxOut {
+                    value: change_val,
+                    version: 0,
+                    pk_script: sstxchange_pk.clone(),
+                },
+            ],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let ticket_txid = ticket_tx.tx_hash();
+        let mut blk2 = mine_simnet_block(
+            blk1.block_hash(),
+            2,
+            blk1.header.timestamp + 60,
+            vec![cb2],
+            vec![ticket_tx],
+        );
+        blk2.header.fresh_stake = 1;
+        store.connect_blocks_batch(&[(2, &blk2)]).unwrap();
+
+        // 1. Regular transaction spending `OP_SSTX` (`TicketSubmission` vout 0) must be rejected
+        //    by both `accept_broadcast_tx` and P2P `Mempool::insert`.
+        let mut reg_spending_ticket = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: ticket_txid,
+                    index: 0,
+                    tree: TX_TREE_STAKE,
+                },
+                sequence: u32::MAX,
+                value_in: ticket_price,
+                block_height: 2,
+                block_index: 0,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![TxOut {
+                value: ticket_price - 10_000,
+                version: 0,
+                pk_script: p2pkh.clone(),
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        reg_spending_ticket.tx_in[0].signature_script = signature_script(
+            &reg_spending_ticket,
+            0,
+            &sstx_pk,
+            SIG_HASH_ALL,
+            &priv_bytes,
+            SignatureType::EcdsaSecp256k1,
+            true,
+        )
+        .unwrap();
+
+        let mp = Mempool::new();
+        assert!(
+            mp.accept_broadcast_tx(reg_spending_ticket.clone(), &store)
+                .is_err(),
+            "Regular tx spending OP_SSTX ticket output must be rejected by accept_broadcast_tx"
+        );
+        assert!(
+            mp.insert(reg_spending_ticket, &store).is_none(),
+            "Regular tx spending OP_SSTX ticket output must be rejected by P2P mempool insert"
+        );
+
+        // 2. Vote (`SSGen`) spending non-`TicketSubmission` (`OP_SSTXCHANGE` vout 2) must be rejected,
+        //    and immature Vote spending `OP_SSTX` before `ticket_maturity + 1` blocks must be rejected.
+        let build_ssgen = |prev_hash: Hash,
+                           prev_vout: u32,
+                           prev_tree: i8,
+                           prev_script: &[u8],
+                           prev_val: i64,
+                           stakebase_val: i64,
+                           out_val: i64,
+                           voted_hash: Hash,
+                           voted_height: u32| {
+            let block_ref =
+                dcroxide_txscript::generate_ssgen_block_ref(voted_hash, voted_height).unwrap();
+            let mut vb_data = Vec::with_capacity(6);
+            vb_data.extend_from_slice(&1u16.to_le_bytes());
+            vb_data.extend_from_slice(&0u32.to_le_bytes());
+            let vote_script = ScriptBuilder::new()
+                .add_op(OP_RETURN)
+                .add_data(&vb_data)
+                .script()
+                .unwrap();
+            let mut vtx = MsgTx {
+                ser_type: TxSerializeType::Full,
+                version: 1,
+                tx_in: vec![
+                    TxIn {
+                        previous_out_point: OutPoint {
+                            hash: Hash::ZERO,
+                            index: u32::MAX,
+                            tree: TX_TREE_REGULAR,
+                        },
+                        sequence: u32::MAX,
+                        value_in: stakebase_val,
+                        block_height: 0,
+                        block_index: u32::MAX,
+                        signature_script: network.params().stake_base_sig_script.clone(),
+                    },
+                    TxIn {
+                        previous_out_point: OutPoint {
+                            hash: prev_hash,
+                            index: prev_vout,
+                            tree: prev_tree,
+                        },
+                        sequence: u32::MAX,
+                        value_in: prev_val,
+                        block_height: 2,
+                        block_index: 0,
+                        signature_script: Vec::new(),
+                    },
+                ],
+                tx_out: vec![
+                    TxOut {
+                        value: 0,
+                        version: 0,
+                        pk_script: block_ref,
+                    },
+                    TxOut {
+                        value: 0,
+                        version: 0,
+                        pk_script: vote_script,
+                    },
+                    TxOut {
+                        value: out_val,
+                        version: 0,
+                        pk_script: stake_p2pkh(OP_SSGEN),
+                    },
+                ],
+                lock_time: 0,
+                expiry: 0,
+            };
+            vtx.tx_in[1].signature_script = signature_script(
+                &vtx,
+                1,
+                prev_script,
+                SIG_HASH_ALL,
+                &priv_bytes,
+                SignatureType::EcdsaSecp256k1,
+                true,
+            )
+            .unwrap();
+            vtx
+        };
+
+        let bogus_vote_non_ticket = build_ssgen(
+            ticket_txid,
+            2,
+            TX_TREE_STAKE,
+            &sstxchange_pk,
+            change_val,
+            1_0000_0000,
+            change_val + 1_0000_0000,
+            blk2.block_hash(),
+            2,
+        );
+        assert!(
+            mp.accept_broadcast_tx(bogus_vote_non_ticket.clone(), &store)
+                .is_err(),
+            "Vote spending non-TicketSubmission output must be rejected"
+        );
+        assert!(mp.insert(bogus_vote_non_ticket, &store).is_none());
+
+        let immature_vote = build_ssgen(
+            ticket_txid,
+            0,
+            TX_TREE_STAKE,
+            &sstx_pk,
+            ticket_price,
+            1_0000_0000,
+            ticket_price + 1_0000_0000,
+            blk2.block_hash(),
+            2,
+        );
+        assert!(
+            mp.accept_broadcast_tx(immature_vote, &store).is_err(),
+            "Immature Vote before ticket_maturity + 1 must be rejected on HTTP broadcast"
+        );
+
+        // Advance chain to height 18 (`2 + Simnet ticket_maturity(16)`), so next spend height is 19 (`19 - 2 = 17 >= 16 + 1`).
+        let mut prev_blk = blk2;
+        let mut batch = Vec::new();
+        for h in 3u32..=18u32 {
+            let cb = MsgTx {
+                ser_type: TxSerializeType::Full,
+                version: dcroxide_stake::TX_VERSION_TREASURY,
+                tx_in: vec![TxIn {
+                    previous_out_point: OutPoint {
+                        hash: Hash::ZERO,
+                        index: u32::MAX,
+                        tree: TX_TREE_REGULAR,
+                    },
+                    sequence: u32::MAX,
+                    value_in: 30_0000_0000,
+                    block_height: 0,
+                    block_index: u32::MAX,
+                    signature_script: vec![0x02, h as u8, 0x05, 0x06],
+                }],
+                tx_out: vec![TxOut {
+                    value: 30_0000_0000,
+                    version: 0,
+                    pk_script: vec![0x51],
+                }],
+                lock_time: 0,
+                expiry: 0,
+            };
+            let blk = mine_simnet_block(
+                prev_blk.block_hash(),
+                h,
+                prev_blk.header.timestamp + 60,
+                vec![cb],
+                Vec::new(),
+            );
+            prev_blk = blk.clone();
+            batch.push((h, blk));
+        }
+        let refs: Vec<(u32, &MsgBlock)> = batch.iter().map(|(h, b)| (*h, b)).collect();
+        store.connect_blocks_batch(&refs).unwrap();
+
+        // 3. Inflated-output Vote (`21,000,000 DCR > ticket_price + base_subsidy`) must be rejected.
+        let inflated_out = 21_000_000i64 * 100_000_000;
+        let inflated_vote = build_ssgen(
+            ticket_txid,
+            0,
+            TX_TREE_STAKE,
+            &sstx_pk,
+            ticket_price,
+            inflated_out - ticket_price,
+            inflated_out,
+            prev_blk.block_hash(),
+            18,
+        );
+        assert!(
+            mp.accept_broadcast_tx(inflated_vote.clone(), &store)
+                .is_err(),
+            "Inflated Vote exceeding ticket_input + base_subsidy must be rejected"
+        );
+        assert!(
+            mp.insert(inflated_vote, &store).is_none(),
+            "Inflated Vote exceeding ticket_input + base_subsidy must be rejected on P2P relay"
+        );
+
+        // Valid matured Vote and valid matured Revocation spending `OP_SSTX` must succeed.
+        let valid_vote = build_ssgen(
+            ticket_txid,
+            0,
+            TX_TREE_STAKE,
+            &sstx_pk,
+            ticket_price,
+            1_0000_0000,
+            ticket_price + 1_0000_0000,
+            prev_blk.block_hash(),
+            18,
+        );
+        let mp_vote = Mempool::new();
+        assert!(mp_vote.accept_broadcast_tx(valid_vote, &store).is_ok());
+
+        let mut valid_rev = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: ticket_txid,
+                    index: 0,
+                    tree: TX_TREE_STAKE,
+                },
+                sequence: u32::MAX,
+                value_in: ticket_price,
+                block_height: 2,
+                block_index: 0,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![TxOut {
+                value: ticket_price - 10_000,
+                version: 0,
+                pk_script: stake_p2pkh(OP_SSRTX),
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        valid_rev.tx_in[0].signature_script = signature_script(
+            &valid_rev,
+            0,
+            &sstx_pk,
+            SIG_HASH_ALL,
+            &priv_bytes,
+            SignatureType::EcdsaSecp256k1,
+            true,
+        )
+        .unwrap();
+        let mp_rev = Mempool::new();
+        assert!(mp_rev.accept_broadcast_tx(valid_rev, &store).is_ok());
+
+        // 4. `NoWitness` P2P transaction must be rejected before poisoning `MempoolState.orphans`.
+        let parent_tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: batch[0].1.transactions[0].tx_hash(),
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 30_0000_0000,
+                block_height: 3,
+                block_index: 0,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![TxOut {
+                value: 29_9999_0000,
+                version: 0,
+                pk_script: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let parent_txid = parent_tx.tx_hash();
+        let full_child = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: parent_txid,
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 29_9999_0000,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![TxOut {
+                value: 29_9998_0000,
+                version: 0,
+                pk_script: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let mut no_witness_child = full_child.clone();
+        no_witness_child.ser_type = TxSerializeType::NoWitness;
+        assert_eq!(no_witness_child.tx_hash(), full_child.tx_hash());
+
+        let mp_orph = Mempool::new();
+        assert!(
+            mp_orph
+                .insert_with_orphans(no_witness_child, &store)
+                .is_empty()
+        );
+        assert!(
+            mp_orph
+                .insert_with_orphans(full_child.clone(), &store)
+                .is_empty()
+        );
+        let admitted = mp_orph.insert_with_orphans(parent_tx, &store);
+        assert_eq!(
+            admitted.len(),
+            2,
+            "NoWitness orphan must not poison the orphan slot for the real Full child transaction"
+        );
+        assert!(mp_orph.contains(&full_child.tx_hash()));
+    }
 }

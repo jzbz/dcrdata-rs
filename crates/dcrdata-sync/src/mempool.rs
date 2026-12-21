@@ -5,11 +5,12 @@ use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dcrdata_db::{
-    ChainStore, DcrNetwork, MixTxInfo, TxKind, classify_mix_tx, classify_standalone_tx,
+    AddrKey, ChainStore, DcrNetwork, MixTxInfo, ScriptKind, TxKind, classify_mix_tx,
+    classify_standalone_tx,
 };
 use dcroxide_chainhash::Hash;
 use dcroxide_txscript::{Engine, ScriptFlags, is_unspendable};
-use dcroxide_wire::MsgTx;
+use dcroxide_wire::{MsgTx, TxSerializeType};
 use serde::Serialize;
 
 /// Maximum possible Decred supply in atoms (21,000,000 DCR).
@@ -112,9 +113,18 @@ fn verify_input_script(
         .map_err(|e| format!("input {vin_idx} script verification failed: {e}"))
 }
 
+const fn is_ticket_spend_input(kind: TxKind, vin_idx: usize) -> bool {
+    (matches!(kind, TxKind::Vote) && vin_idx == 1)
+        || (matches!(kind, TxKind::Revocation) && vin_idx == 0)
+}
+
 /// Validates standalone Decred transaction sanity and rejects block-only (`Coinbase` and
-/// `TreasuryBase`) or illegal null-outpoint transactions unsuitable for mempool/P2P relay.
+/// `TreasuryBase`), non-`Full` serializations, or illegal null-outpoint transactions unsuitable
+/// for mempool/P2P relay.
 pub fn validate_relay_tx(tx: &MsgTx, network: DcrNetwork) -> std::result::Result<TxKind, String> {
+    if tx.ser_type != TxSerializeType::Full {
+        return Err("transaction must use full serialization (prefix + witness)".into());
+    }
     let max_tx_size = network.params().max_tx_size as u64;
     dcroxide_standalone::check_transaction_sanity(tx, max_tx_size).map_err(|e| e.to_string())?;
 
@@ -179,7 +189,10 @@ fn validate_broadcast_inputs(
         .map_err(|e| e.to_string())?
         .indexed_height
         .unwrap_or(0);
-    let coinbase_maturity = u32::from(store.network().params().coinbase_maturity);
+    let params = store.network().params();
+    let coinbase_maturity = u32::from(params.coinbase_maturity);
+    let ticket_maturity = u32::from(params.ticket_maturity);
+    let max_vote_subsidy = u64::try_from(params.base_subsidy).unwrap_or(0);
     let flags = standard_verify_flags(kind);
 
     let total_out_atoms: u64 = tx.tx_out.iter().try_fold(0u64, |acc, o| {
@@ -222,12 +235,32 @@ fn validate_broadcast_inputs(
     let mut verified_inputs = 0usize;
 
     for (&(vin_idx, prev_hash, prev_vout, prev_tree), utxo_opt) in non_null_vins.iter().zip(utxos) {
+        let ticket_slot = is_ticket_spend_input(kind, vin_idx);
         if let Some(utxo) = utxo_opt {
             if i8::try_from(utxo.tree).ok() != Some(prev_tree) {
                 return Err(format!(
                     "input {prev_hash}:{prev_vout} tree mismatch (expected {}, got {prev_tree})",
                     utxo.tree
                 ));
+            }
+            if (utxo.script_kind == ScriptKind::TicketSubmission) != ticket_slot {
+                if utxo.script_kind == ScriptKind::TicketSubmission {
+                    return Err(format!(
+                        "ticket submission output {prev_hash}:{prev_vout} can only be spent by a vote or revocation"
+                    ));
+                }
+                return Err(format!(
+                    "ticket input {prev_hash}:{prev_vout} must reference a ticket submission output"
+                ));
+            }
+            if utxo.script_kind == ScriptKind::TicketSubmission {
+                let required = ticket_maturity.saturating_add(1);
+                let spend_height = tip_height.saturating_add(1);
+                if spend_height.saturating_sub(utxo.height) < required {
+                    return Err(format!(
+                        "ticket input {prev_hash}:{prev_vout} has not reached required ticket maturity ({required})"
+                    ));
+                }
             }
             if matches!(
                 utxo.tx_kind,
@@ -244,11 +277,23 @@ fn validate_broadcast_inputs(
             confirmed_parent_hashes.push(prev_hash);
             confirmed_outpoints.push((prev_hash, prev_vout));
         } else if let Some(parent_mp) = mempool.get(&prev_hash) {
+            if ticket_slot {
+                return Err(format!(
+                    "ticket input {prev_hash}:{prev_vout} cannot spend an unconfirmed transaction"
+                ));
+            }
             let Some(prev_out) = parent_mp.tx.tx_out.get(prev_vout as usize) else {
                 return Err(format!(
                     "unconfirmed input {prev_hash}:{prev_vout} output index out of bounds"
                 ));
             };
+            if AddrKey::from_script(prev_out.version, &prev_out.pk_script, store.network()).0
+                == ScriptKind::TicketSubmission
+            {
+                return Err(format!(
+                    "unconfirmed ticket submission output {prev_hash}:{prev_vout} cannot be spent"
+                ));
+            }
             if is_unspendable(prev_out.value, &prev_out.pk_script) {
                 return Err(format!(
                     "unconfirmed input {prev_hash}:{prev_vout} is unspendable"
@@ -345,7 +390,14 @@ fn validate_broadcast_inputs(
     if verified_inputs == 0 {
         return Err("transaction has no verifiable inputs".into());
     }
-    if kind != TxKind::Vote && total_in_atoms < total_out_atoms {
+    if kind == TxKind::Vote {
+        let max_vote_out = total_in_atoms.saturating_add(max_vote_subsidy);
+        if total_out_atoms > max_vote_out {
+            return Err(format!(
+                "vote transaction outputs ({total_out_atoms}) exceed ticket input plus max subsidy ({max_vote_out})"
+            ));
+        }
+    } else if total_in_atoms < total_out_atoms {
         return Err(format!(
             "transaction inputs ({total_in_atoms}) are less than outputs ({total_out_atoms})"
         ));
@@ -808,11 +860,12 @@ impl Mempool {
             }
             _ => {
                 let mut sum = 0u64;
+                let mut stakebase_atoms = 0u64;
                 let mut non_null_vins: Vec<(usize, Hash, u32, i8)> =
                     Vec::with_capacity(tx.tx_in.len());
                 for (vin_idx, inp) in tx.tx_in.iter().enumerate() {
                     if tx_kind == TxKind::Vote && vin_idx == 0 {
-                        sum = sum.saturating_add(inp.value_in.max(0) as u64);
+                        stakebase_atoms = u64::try_from(inp.value_in).ok()?;
                         continue;
                     }
                     let op = &inp.previous_out_point;
@@ -835,14 +888,30 @@ impl Mempool {
                 for (&(vin_idx, prev_hash, prev_vout, prev_tree), utxo_opt) in
                     non_null_vins.iter().zip(utxos)
                 {
+                    let ticket_slot = is_ticket_spend_input(tx_kind, vin_idx);
                     if let Some(utxo) = utxo_opt {
                         if i8::try_from(utxo.tree).ok() != Some(prev_tree) {
+                            return None;
+                        }
+                        if (utxo.script_kind == ScriptKind::TicketSubmission) != ticket_slot {
                             return None;
                         }
                         confirmed_items.push((vin_idx, prev_hash, prev_vout, utxo.value_atoms));
                         confirmed_parent_hashes.push(prev_hash);
                     } else if let Some(parent_mp) = self.get(&prev_hash) {
+                        if ticket_slot {
+                            return None;
+                        }
                         let prev_out = parent_mp.tx.tx_out.get(prev_vout as usize)?;
+                        if AddrKey::from_script(
+                            prev_out.version,
+                            &prev_out.pk_script,
+                            store.network(),
+                        )
+                        .0 == ScriptKind::TicketSubmission
+                        {
+                            return None;
+                        }
                         if is_unspendable(prev_out.value, &prev_out.pk_script) {
                             return None;
                         }
@@ -930,6 +999,16 @@ impl Mempool {
                             verified_inputs += 1;
                         }
                     }
+                }
+                if missing_parents.is_empty() && tx_kind == TxKind::Vote {
+                    let max_vote_subsidy =
+                        u64::try_from(store.network().params().base_subsidy).unwrap_or(0);
+                    if stakebase_atoms > max_vote_subsidy
+                        || total_out_atoms > sum.saturating_add(max_vote_subsidy)
+                    {
+                        return None;
+                    }
+                    sum = sum.saturating_add(stakebase_atoms);
                 }
                 sum
             }
