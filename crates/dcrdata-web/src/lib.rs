@@ -3485,4 +3485,85 @@ mod tests {
             .unwrap();
         assert_eq!(verify_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
+
+    #[test]
+    fn tools_form_js_renders_plain_text_rate_limit_and_json_responses() {
+        let app_js = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../public/js/app.js")
+            .canonicalize()
+            .unwrap();
+        let script = r"
+import { pathToFileURL } from 'node:url';
+import assert from 'node:assert/strict';
+
+let submitHandler = null;
+const formEl = {
+  addEventListener(ev, fn) {
+    if (ev === 'submit') submitHandler = fn;
+  },
+};
+const outEl = { hidden: true, textContent: '' };
+
+globalThis.window = {};
+globalThis.document = {
+  querySelector: () => null,
+  getElementById(id) {
+    if (id === 'tool-broadcast-form') return formEl;
+    if (id === 'tool-broadcast-out') return outEl;
+    return null;
+  },
+};
+globalThis.FormData = class {
+  entries() {
+    return [['hex', '00']];
+  }
+};
+
+let nextResp = null;
+globalThis.fetch = async () => nextResp;
+
+await import(pathToFileURL(process.argv[1]).href);
+assert.ok(submitHandler, 'wireJsonForm must attach submit handler to tool-broadcast-form');
+
+// 1. Plain-text HTTP 429 from rate_limit_middleware must display status + message, not SyntaxError.
+nextResp = new Response('rate limit exceeded', {
+  status: 429,
+  statusText: 'Too Many Requests',
+  headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+});
+await submitHandler({ preventDefault() {} });
+assert.equal(outEl.textContent, 'HTTP 429: rate limit exceeded');
+
+// 2. JSON responses (200 and 400) continue to pretty-print with 2-space indentation.
+nextResp = new Response(JSON.stringify({ txid: 'abc123' }), {
+  status: 200,
+  headers: { 'Content-Type': 'application/json' },
+});
+await submitHandler({ preventDefault() {} });
+assert.equal(outEl.textContent, JSON.stringify({ txid: 'abc123' }, null, 2));
+
+// 3. Empty non-JSON error responses fall back to HTTP status + statusText.
+nextResp = new Response('', {
+  status: 502,
+  statusText: 'Bad Gateway',
+});
+await submitHandler({ preventDefault() {} });
+assert.equal(outEl.textContent, 'HTTP 502: Bad Gateway');
+";
+        let out = match std::process::Command::new("node")
+            .args(["--input-type=module", "-e", script])
+            .arg(&app_js)
+            .output()
+        {
+            Ok(o) => o,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => panic!("failed spawning node: {e}"),
+        };
+        assert!(
+            out.status.success(),
+            "public/js/app.js wireJsonForm test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

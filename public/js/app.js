@@ -310,8 +310,14 @@ function wireJsonForm(formId, outId, endpoint) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });
-      const data = await resp.json();
-      out.textContent = JSON.stringify(data, null, 2);
+      const text = await resp.text();
+      try {
+        const data = JSON.parse(text);
+        out.textContent = JSON.stringify(data, null, 2);
+      } catch (_) {
+        const detail = text.trim() || resp.statusText || 'request failed';
+        out.textContent = `HTTP ${resp.status}: ${detail}`;
+      }
     } catch (err) {
       out.textContent = `Request failed: ${err}`;
     }
