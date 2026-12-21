@@ -737,7 +737,7 @@ pub(crate) async fn sync_blocks_to_height_with_hooks(
         status.store(Arc::new(snap));
     };
 
-    let sync_res: Result<()> = async {
+    let mut sync_res: Result<()> = async {
         loop {
             if *stop_rx.borrow_and_update() {
                 break;
@@ -873,16 +873,21 @@ pub(crate) async fn sync_blocks_to_height_with_hooks(
     }
     .await;
 
-    if let Some((batch_len, was_durable, rx_commit)) = in_flight.take()
-        && let Ok(Ok(outcome)) = rx_commit.await
-    {
-        apply_outcome(
-            outcome,
-            batch_len,
-            was_durable,
-            &mut blocks_since_durable,
-            &mut indexed_count,
-        );
+    if let Some((batch_len, was_durable, rx_commit)) = in_flight.take() {
+        match drain_in_flight_commit(rx_commit).await {
+            Ok(outcome) => apply_outcome(
+                outcome,
+                batch_len,
+                was_durable,
+                &mut blocks_since_durable,
+                &mut indexed_count,
+            ),
+            Err(e) => {
+                if sync_res.is_ok() {
+                    sync_res = Err(e);
+                }
+            }
+        }
     }
 
     if sync_res.is_ok() && !*shutdown.borrow() {
@@ -893,21 +898,27 @@ pub(crate) async fn sync_blocks_to_height_with_hooks(
         }
         if !tail.is_empty() {
             let tail_len = tail.len();
-            let outcome = indexer
+            match indexer
                 .connect_batch(tail, collect_txids, collect_events, true)
-                .await?;
-            apply_outcome(
-                outcome,
-                tail_len,
-                true,
-                &mut blocks_since_durable,
-                &mut indexed_count,
-            );
+                .await
+            {
+                Ok(outcome) => apply_outcome(
+                    outcome,
+                    tail_len,
+                    true,
+                    &mut blocks_since_durable,
+                    &mut indexed_count,
+                ),
+                Err(e) => sync_res = Err(e),
+            }
         }
     }
 
-    if blocks_since_durable > 0 {
-        indexer.flush_durable().await?;
+    if sync_res.is_ok()
+        && blocks_since_durable > 0
+        && let Err(e) = indexer.flush_durable().await
+    {
+        sync_res = Err(e);
     }
 
     drop(rx);
@@ -1214,4 +1225,54 @@ async fn fetch_chunk(
     }
 
     Ok(out)
+}
+
+async fn drain_in_flight_commit(
+    rx_commit: oneshot::Receiver<Result<BatchCommitOutcome>>,
+) -> Result<BatchCommitOutcome> {
+    rx_commit
+        .await
+        .map_err(|_| SyncError::Protocol("block indexer worker dropped batch reply".into()))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dcrdata_db::ChainSummary;
+
+    #[tokio::test]
+    async fn drain_in_flight_commit_propagates_batch_commit_and_channel_errors() {
+        // 1. Batch commit error from `dcrdata-indexer` must propagate rather than being discarded.
+        let (tx_err, rx_err) = oneshot::channel();
+        assert!(
+            tx_err
+                .send(Err(SyncError::Protocol("simulated disk full".into())))
+                .is_ok()
+        );
+        let Err(err) = drain_in_flight_commit(rx_err).await else {
+            panic!("expected commit error to propagate");
+        };
+        assert!(err.to_string().contains("simulated disk full"));
+
+        // 2. Dropped indexer reply channel must return a protocol error.
+        let (tx_drop, rx_drop) = oneshot::channel::<Result<BatchCommitOutcome>>();
+        drop(tx_drop);
+        let Err(drop_err) = drain_in_flight_commit(rx_drop).await else {
+            panic!("expected dropped channel error to propagate");
+        };
+        assert!(drop_err.to_string().contains("dropped batch reply"));
+
+        // 3. Successful commit returns the outcome unchanged.
+        let (tx_ok, rx_ok) = oneshot::channel();
+        assert!(
+            tx_ok
+                .send(Ok(BatchCommitOutcome {
+                    summary: ChainSummary::default(),
+                    confirmed_txids: Vec::new(),
+                    live_events: Vec::new(),
+                }))
+                .is_ok()
+        );
+        assert!(drain_in_flight_commit(rx_ok).await.is_ok());
+    }
 }
