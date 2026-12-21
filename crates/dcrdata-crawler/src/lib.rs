@@ -197,16 +197,32 @@ impl NetworkCrawler {
         if all_nodes.is_empty() {
             return;
         }
-        let active_cutoff = unix_now().saturating_sub(self.cfg.stale_after_secs.max(3600));
+        let now = unix_now();
+        let active_cutoff = now.saturating_sub(self.cfg.stale_after_secs.max(3600));
         let reachable: Vec<CrawledNode> = all_nodes
             .iter()
             .filter(|n| n.last_success >= active_cutoff && n.last_success > 0)
             .cloned()
             .collect();
         let mut geo_map = HashMap::new();
-        for n in &reachable {
-            if let Ok(Some(g)) = self.store.get_geo(&n.host) {
-                geo_map.insert(n.host.clone(), g);
+        if !self.cfg.skip_geo {
+            if self.geo.uses_mmdb() {
+                for n in &reachable {
+                    if !geo_map.contains_key(&n.host)
+                        && let Ok(ip) = n.host.parse::<IpAddr>()
+                        && let Some(g) = self.geo.lookup_mmdb(ip, now)
+                    {
+                        geo_map.insert(n.host.clone(), g);
+                    }
+                }
+            } else {
+                for n in &reachable {
+                    if !geo_map.contains_key(&n.host)
+                        && let Ok(Some(g)) = self.store.get_geo(&n.host)
+                    {
+                        geo_map.insert(n.host.clone(), g);
+                    }
+                }
             }
         }
         let updated_at = reachable.iter().map(|n| n.last_success).max().unwrap_or(0);
@@ -1373,5 +1389,113 @@ mod tests {
             persisted.iter().all(|n| n.net_type != "onion"),
             "gossiped .onion addresses must not be admitted when Tor probing is disabled"
         );
+    }
+
+    #[test]
+    fn hydrate_snapshot_from_store_uses_mmdb_and_respects_skip_geo() {
+        use crate::geo::test_mmdb::{
+            build_single_record_mmdb, mmdb_double, mmdb_map, mmdb_str, mmdb_u32,
+        };
+        use dcrdata_db::GeoRecord;
+
+        let dir = tempdir().unwrap();
+        let store = Arc::new(CrawlerStore::open(dir.path()).unwrap());
+        let now = unix_now();
+        store
+            .save_nodes(&[CrawledNode {
+                key: "95.179.153.189:9108".into(),
+                host: "95.179.153.189".into(),
+                port: 9108,
+                net_type: "ipv4".into(),
+                user_agent: "/dcrd:2.1.7/".into(),
+                protocol_version: 12,
+                services: 1,
+                has_node_network: true,
+                start_height: 900_000,
+                latency_ms: 42,
+                first_seen: now,
+                last_seen: now,
+                last_success: now,
+            }])
+            .unwrap();
+
+        // 1. Offline `.mmdb` readers must hydrate `/map` on startup even when `geo_cache` in
+        //    `crawler.redb` is empty (such as under `dcrdata serve --no-crawl --geoip-city ...`).
+        let city_record = mmdb_map(&[
+            (
+                "country",
+                mmdb_map(&[
+                    ("iso_code", mmdb_str("DE")),
+                    ("names", mmdb_map(&[("en", mmdb_str("Germany"))])),
+                ]),
+            ),
+            (
+                "city",
+                mmdb_map(&[("names", mmdb_map(&[("en", mmdb_str("Frankfurt"))]))]),
+            ),
+            (
+                "location",
+                mmdb_map(&[
+                    ("latitude", mmdb_double(50.1109)),
+                    ("longitude", mmdb_double(8.6821)),
+                ]),
+            ),
+        ]);
+        let asn_record = mmdb_map(&[
+            ("autonomous_system_number", mmdb_u32(20473)),
+            ("autonomous_system_organization", mmdb_str("Vultr")),
+        ]);
+        let city_path = dir.path().join("city.mmdb");
+        let asn_path = dir.path().join("asn.mmdb");
+        std::fs::write(
+            &city_path,
+            build_single_record_mmdb("GeoIP2-City", &city_record),
+        )
+        .unwrap();
+        std::fs::write(
+            &asn_path,
+            build_single_record_mmdb("GeoLite2-ASN", &asn_record),
+        )
+        .unwrap();
+
+        let mut mmdb_cfg = CrawlerConfig::for_network(DcrNetwork::Mainnet);
+        mmdb_cfg.geo_city_mmdb = Some(city_path);
+        mmdb_cfg.geo_asn_mmdb = Some(asn_path);
+        let (_crawler, snap) = NetworkCrawler::new(mmdb_cfg, Arc::clone(&store)).unwrap();
+        let hydrated = snap.load();
+        assert_eq!(
+            hydrated.nodes[0].country_code, "DE",
+            "hydrate_snapshot_from_store must resolve configured .mmdb files on startup"
+        );
+        assert_eq!(hydrated.nodes[0].country_name, "Germany");
+        assert_eq!(hydrated.nodes[0].city, "Frankfurt");
+        assert_eq!(hydrated.nodes[0].asn, "AS20473 Vultr");
+        assert_eq!(hydrated.summary.countries.len(), 1);
+        assert_eq!(hydrated.summary.asns.len(), 1);
+
+        // 2. When `skip_geo = true`, startup hydration must omit cached `geo_cache` entries too.
+        store
+            .put_geo_batch(&[(
+                "95.179.153.189".into(),
+                GeoRecord {
+                    country_code: "US".into(),
+                    country_name: "United States".into(),
+                    city: "New York".into(),
+                    lat: 40.7,
+                    lon: -74.0,
+                    asn: "AS64512 Example".into(),
+                    fetched_at: now,
+                },
+            )])
+            .unwrap();
+        let mut skip_cfg = CrawlerConfig::for_network(DcrNetwork::Mainnet);
+        skip_cfg.skip_geo = true;
+        let (_crawler2, snap2) = NetworkCrawler::new(skip_cfg, Arc::clone(&store)).unwrap();
+        let hydrated2 = snap2.load();
+        assert_eq!(
+            hydrated2.nodes[0].country_code, "",
+            "hydrate_snapshot_from_store must omit geolocation when skip_geo is true"
+        );
+        assert_eq!(hydrated2.summary.countries.len(), 0);
     }
 }

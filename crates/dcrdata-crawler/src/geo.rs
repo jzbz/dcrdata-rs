@@ -246,7 +246,7 @@ impl GeoLocator {
         results
     }
 
-    fn lookup_mmdb(&self, ip: IpAddr, now: u64) -> Option<GeoRecord> {
+    pub(crate) fn lookup_mmdb(&self, ip: IpAddr, now: u64) -> Option<GeoRecord> {
         let mut country_code = String::new();
         let mut country_name = String::new();
         let mut city = String::new();
