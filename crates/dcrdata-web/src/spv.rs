@@ -632,14 +632,23 @@ async fn forward_json_request(
 
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut out = Vec::new();
-    while let Ok(Some(chunk)) = resp.chunk().await {
-        if out.len().saturating_add(chunk.len()) > max_resp_bytes {
-            return json_error(
-                StatusCode::BAD_GATEWAY,
-                "upstream response exceeded size limit",
-            );
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if out.len().saturating_add(chunk.len()) > max_resp_bytes {
+                    return json_error(
+                        StatusCode::BAD_GATEWAY,
+                        "upstream response exceeded size limit",
+                    );
+                }
+                out.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(e) => {
+                debug!("upstream body read error for {upstream}: {e}");
+                return json_error(StatusCode::BAD_GATEWAY, "upstream response truncated");
+            }
         }
-        out.extend_from_slice(&chunk);
     }
 
     Response::builder()
@@ -648,4 +657,68 @@ async fn forward_json_request(
         .header(header::CACHE_CONTROL, "no-store")
         .body(axum::body::Body::from(out))
         .expect("valid proxy response")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn forward_json_request_returns_bad_gateway_on_truncated_upstream_body() {
+        let trunc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trunc_addr = trunc_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = trunc_listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"a\":",
+                )
+                .await;
+            let _ = sock.shutdown().await;
+        });
+
+        let resp = forward_json_request(
+            Method::GET,
+            &format!("http://{trunc_addr}/records"),
+            None,
+            MAX_POLITEIA_RESP_BYTES,
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_GATEWAY,
+            "mid-stream upstream body error must return 502 Bad Gateway, not 200 OK with truncated JSON"
+        );
+
+        let ok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_addr = ok_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = ok_listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"a\":1}\r\n0\r\n\r\n",
+                )
+                .await;
+            let _ = sock.shutdown().await;
+        });
+
+        let ok_resp = forward_json_request(
+            Method::GET,
+            &format!("http://{ok_addr}/records"),
+            None,
+            MAX_POLITEIA_RESP_BYTES,
+        )
+        .await;
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(ok_resp.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"{\"a\":1}");
+    }
 }
