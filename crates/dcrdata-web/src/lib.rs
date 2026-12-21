@@ -271,6 +271,8 @@ mod tests {
             "/api/v1/map/summary",
             "/api/v1/map/nodes",
             "/public/css/main.css",
+            "/public/fonts/space-grotesk-latin.woff2",
+            "/public/fonts/jetbrains-mono-latin.woff2",
             "/public/js/worldmap.js",
             "/public/js/app.js",
             "/public/images/dcr.svg",
@@ -306,6 +308,12 @@ mod tests {
         assert!(html.contains(r#"href="https://dcr.pw/""#));
         assert!(html.contains(r#"<span class="sub">Explorer &amp; Network Map</span>"#));
         assert!(html.contains(r#"<div class="row"><span>dcrdata-rs</span><span class="v">v"#));
+        assert!(html.contains(
+            r#"<link rel="preload" href="/public/fonts/space-grotesk-latin.woff2" as="font" type="font/woff2" crossorigin>"#
+        ));
+        assert!(html.contains(
+            r#"<link rel="preload" href="/public/fonts/jetbrains-mono-latin.woff2" as="font" type="font/woff2" crossorigin>"#
+        ));
         assert!(html.contains(r#"<a href="/api">api</a>"#));
         assert!(!html.contains(r#"<a href="/api">API</a>"#));
         assert!(html.contains(r#"href="https://github.com/jzbz/dcrdata-rs""#));
