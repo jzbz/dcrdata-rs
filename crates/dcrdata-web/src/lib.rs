@@ -8,6 +8,7 @@ pub mod ratelimit;
 pub mod spv;
 pub mod state;
 
+use axum::extract::DefaultBodyLimit;
 use axum::http::{HeaderName, HeaderValue, header};
 use axum::routing::{get, post};
 use axum::{Extension, Router, middleware};
@@ -16,6 +17,12 @@ use tower_http::set_header::SetResponseHeaderLayer;
 
 pub use ratelimit::{RateLimitConfig, RateLimiter};
 pub use state::{AppState, Chrome};
+
+/// Route-scoped HTTP body ceiling for raw-transaction hex POST routes: 8 MiB hex
+/// (`MAX_RAW_TX_BYTES * 2`) plus 64 KiB JSON/form envelope headroom so payloads up to
+/// 4 MiB raw transaction bytes reach `decode_raw_tx_hex` (and slightly oversized hex
+/// receives a structured JSON 413 error) while all other routes keep Axum's 2 MiB default.
+const RAW_TX_ROUTE_BODY_LIMIT: usize = state::MAX_RAW_TX_BYTES * 2 + 64 * 1024;
 
 /// Builds the complete `dcrdata-rs` Axum [`Router`] with default rate limiting,
 /// CSP/security headers, and gzip compression.
@@ -69,8 +76,14 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
         .route("/api/v1/charts", get(api::api_charts))
         .route("/api/v1/map/summary", get(api::api_map_summary))
         .route("/api/v1/map/nodes", get(api::api_map_nodes))
-        .route("/api/v1/tools/decode", post(api::api_tool_decode))
-        .route("/api/v1/tools/broadcast", post(api::api_tool_broadcast))
+        .route(
+            "/api/v1/tools/decode",
+            post(api::api_tool_decode).layer(DefaultBodyLimit::max(RAW_TX_ROUTE_BODY_LIMIT)),
+        )
+        .route(
+            "/api/v1/tools/broadcast",
+            post(api::api_tool_broadcast).layer(DefaultBodyLimit::max(RAW_TX_ROUTE_BODY_LIMIT)),
+        )
         .route(
             "/api/v1/tools/verify-message",
             post(api::api_tool_verify_message),
@@ -116,7 +129,10 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
         )
         .route("/insight/api/tx/{txid}", get(compat::insight_tx))
         .route("/insight/api/rawtx/{txid}", get(compat::insight_rawtx))
-        .route("/insight/api/tx/send", post(compat::insight_tx_send))
+        .route(
+            "/insight/api/tx/send",
+            post(compat::insight_tx_send).layer(DefaultBodyLimit::max(RAW_TX_ROUTE_BODY_LIMIT)),
+        )
         .route(
             "/insight/api/utils/estimatefee",
             get(compat::insight_estimate_fee),
@@ -3340,5 +3356,133 @@ mod tests {
         .unwrap();
         assert!(charts_html.contains("Anonymity Set (Mixed Supply, DCR)"));
         assert!(charts_html.contains("Daily Mixed Volume (DCR)"));
+    }
+
+    #[tokio::test]
+    async fn raw_tx_post_routes_accept_over_1mib_tx_up_to_4mib_and_return_json_413() {
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), DcrNetwork::Simnet, 64 * 1024 * 1024).unwrap());
+        let app = build_router_with_config(
+            test_state(store, DcrNetwork::Simnet, NetworkSnapshot::default()),
+            RateLimitConfig {
+                broadcast_burst: 10.0,
+                ..RateLimitConfig::default()
+            },
+        );
+
+        // 1. A valid 1.1 MiB serialized MsgTx (~2.2 MiB JSON body) exceeds Axum's 2 MiB default
+        //    body cap but is well within MAX_RAW_TX_BYTES (4 MiB) and must decode with 200 OK.
+        let large_tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash::from([0x11; 32]),
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 100_000_000,
+                block_height: NULL_BLOCK_HEIGHT,
+                block_index: NULL_BLOCK_INDEX,
+                signature_script: vec![0x51; 1_150_000],
+            }],
+            tx_out: vec![TxOut {
+                value: 99_900_000,
+                version: 0,
+                pk_script: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let raw_bytes = large_tx.serialize();
+        assert!(raw_bytes.len() > 1_100_000 && raw_bytes.len() < state::MAX_RAW_TX_BYTES);
+        let decode_body = serde_json::to_vec(&serde_json::json!({
+            "hex": hex::encode(&raw_bytes),
+        }))
+        .unwrap();
+        assert!(
+            decode_body.len() > 2 * 1024 * 1024,
+            "JSON request body must exceed 2 MiB to test DefaultBodyLimit"
+        );
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/tools/decode")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(decode_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "POST /api/v1/tools/decode must accept >1 MiB raw tx (>2 MiB JSON hex)"
+        );
+        let decoded_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(decoded_json["size"], raw_bytes.len());
+
+        // 2. Payloads just over 4 MiB raw tx (>8 MiB hex) on all three raw-tx POST routes must
+        //    reach `decode_raw_tx_hex` and return structured JSON 413 responses.
+        let over_4mib_hex = "00".repeat(state::MAX_RAW_TX_BYTES + 1);
+        for (uri, field) in [
+            ("/api/v1/tools/decode", "hex"),
+            ("/api/v1/tools/broadcast", "hex"),
+            ("/insight/api/tx/send", "rawtx"),
+        ] {
+            let payload = format!("{{\"{field}\":\"{over_4mib_hex}\"}}");
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(payload))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE, "route {uri}");
+            let err_json: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .expect("413 from raw-tx handler must be structured JSON");
+            assert_eq!(err_json["error"], "transaction exceeds 4 MiB safety limit");
+        }
+
+        // 3. Unrelated JSON POST routes retain Axum's 2 MiB default body limit.
+        let big_msg = "a".repeat(2 * 1024 * 1024 + 1024);
+        let verify_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/tools/verify-message")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "address": "Ssp7J7TUmi5iPhoQnWYNGQbeGhu6V3otJcS",
+                            "signature": "AAAA",
+                            "message": big_msg,
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(verify_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }
