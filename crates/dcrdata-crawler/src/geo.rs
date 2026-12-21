@@ -261,16 +261,20 @@ impl GeoLocator {
         {
             found = true;
             if let Some(iso) = c.country.iso_code {
-                country_code = iso.to_string();
+                country_code = dcrdata_sync::sanitize_peer_str(iso, MAX_GEO_CODE_CHARS);
             }
             if let Some(en) = c.country.names.english {
-                country_name = en.to_string();
+                country_name = dcrdata_sync::sanitize_peer_str(en, MAX_GEO_FIELD_CHARS);
             }
             if let Some(en) = c.city.names.english {
-                city = en.to_string();
+                city = dcrdata_sync::sanitize_peer_str(en, MAX_GEO_FIELD_CHARS);
             }
-            lat = c.location.latitude.unwrap_or(0.0);
-            lon = c.location.longitude.unwrap_or(0.0);
+            let raw_lat = c.location.latitude.unwrap_or(0.0);
+            let raw_lon = c.location.longitude.unwrap_or(0.0);
+            if raw_lat.is_finite() && raw_lon.is_finite() {
+                lat = raw_lat;
+                lon = raw_lon;
+            }
         }
 
         if let Some(reader) = &self.asn_reader
@@ -278,12 +282,13 @@ impl GeoLocator {
             && let Ok(Some(a)) = res.decode::<maxminddb::geoip2::Asn<'_>>()
         {
             found = true;
-            match (a.autonomous_system_number, a.autonomous_system_organization) {
-                (Some(num), Some(org)) => asn = format!("AS{num} {org}"),
-                (Some(num), None) => asn = format!("AS{num}"),
-                (None, Some(org)) => asn = org.to_string(),
-                (None, None) => {}
-            }
+            let raw_asn = match (a.autonomous_system_number, a.autonomous_system_organization) {
+                (Some(num), Some(org)) => format!("AS{num} {org}"),
+                (Some(num), None) => format!("AS{num}"),
+                (None, Some(org)) => org.to_string(),
+                (None, None) => String::new(),
+            };
+            asn = dcrdata_sync::sanitize_peer_str(&raw_asn, MAX_GEO_FIELD_CHARS);
         }
 
         found.then_some(GeoRecord {
@@ -326,11 +331,105 @@ fn unix_now() -> u64 {
 }
 
 #[cfg(test)]
+pub(crate) mod test_mmdb {
+    pub fn mmdb_str(s: &str) -> Vec<u8> {
+        let bytes = s.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len() + 2);
+        if bytes.len() < 29 {
+            out.push(0x40 | (bytes.len() as u8));
+        } else {
+            assert!(bytes.len() < 285, "test mmdb string >= 285 bytes");
+            out.push(0x40 | 0x1d);
+            out.push((bytes.len() - 29) as u8);
+        }
+        out.extend_from_slice(bytes);
+        out
+    }
+
+    pub fn mmdb_double(v: f64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(9);
+        out.push(0x68);
+        out.extend_from_slice(&v.to_be_bytes());
+        out
+    }
+
+    pub fn mmdb_u16(v: u16) -> Vec<u8> {
+        let mut out = Vec::with_capacity(3);
+        out.push(0xa2);
+        out.extend_from_slice(&v.to_be_bytes());
+        out
+    }
+
+    pub fn mmdb_u32(v: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5);
+        out.push(0xc4);
+        out.extend_from_slice(&v.to_be_bytes());
+        out
+    }
+
+    pub fn mmdb_u64(v: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(10);
+        out.push(0x08);
+        out.push(0x02);
+        out.extend_from_slice(&v.to_be_bytes());
+        out
+    }
+
+    pub fn mmdb_array(items: &[Vec<u8>]) -> Vec<u8> {
+        assert!(items.len() < 29);
+        let mut out = vec![items.len() as u8, 0x04];
+        for item in items {
+            out.extend_from_slice(item);
+        }
+        out
+    }
+
+    pub fn mmdb_map(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        assert!(entries.len() < 29);
+        let mut out = vec![0xe0 | (entries.len() as u8)];
+        for (k, v) in entries {
+            out.extend_from_slice(&mmdb_str(k));
+            out.extend_from_slice(v);
+        }
+        out
+    }
+
+    /// Builds a valid 1-node IPv4 MMDB v2 binary whose root record resolves every IPv4
+    /// lookup to `record_data` at offset 0 of the data section.
+    pub fn build_single_record_mmdb(db_type: &str, record_data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        // 1-node search tree (`record_size = 24`, 3 bytes left + 3 bytes right).
+        // Pointer `1 + 16 + 0 = 17` (`0x000011`) resolves to data offset 0.
+        out.extend_from_slice(&[0x00, 0x00, 0x11, 0x00, 0x00, 0x11]);
+        // 16-byte zero separator between search tree and data section.
+        out.extend_from_slice(&[0u8; 16]);
+        // Data section record at offset 0.
+        out.extend_from_slice(record_data);
+        // Metadata marker + metadata map.
+        out.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
+        let meta = mmdb_map(&[
+            ("binary_format_major_version", mmdb_u16(2)),
+            ("binary_format_minor_version", mmdb_u16(0)),
+            ("build_epoch", mmdb_u64(1_750_000_000)),
+            ("database_type", mmdb_str(db_type)),
+            ("description", mmdb_map(&[("en", mmdb_str("test"))])),
+            ("ip_version", mmdb_u16(4)),
+            ("languages", mmdb_array(&[mmdb_str("en")])),
+            ("node_count", mmdb_u32(1)),
+            ("record_size", mmdb_u16(24)),
+        ]);
+        out.extend_from_slice(&meta);
+        out
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use tempfile::tempdir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    use super::test_mmdb::*;
     use super::*;
 
     #[tokio::test]
@@ -443,5 +542,106 @@ mod tests {
         assert!(rec.country_code.chars().all(|c| !c.is_control()));
         assert!(rec.country_code.chars().count() <= 8);
         assert!(rec.asn.chars().all(|c| !c.is_control()));
+    }
+
+    #[tokio::test]
+    async fn lookup_mmdb_clamps_non_finite_coords_and_sanitizes_control_chars() {
+        let dir = tempdir().unwrap();
+        let store = CrawlerStore::open(dir.path()).unwrap();
+        let (_tx, rx) = watch::channel(false);
+
+        let noisy_city = format!("Zurich\u{001b}[31m\n{}", "Z".repeat(160));
+        let city_record = mmdb_map(&[
+            (
+                "country",
+                mmdb_map(&[
+                    ("iso_code", mmdb_str("CH\nEXTRA99")),
+                    ("names", mmdb_map(&[("en", mmdb_str("Switzerland\r\nBad"))])),
+                ]),
+            ),
+            (
+                "city",
+                mmdb_map(&[("names", mmdb_map(&[("en", mmdb_str(&noisy_city))]))]),
+            ),
+            (
+                "location",
+                mmdb_map(&[
+                    ("latitude", mmdb_double(f64::NAN)),
+                    ("longitude", mmdb_double(f64::INFINITY)),
+                ]),
+            ),
+        ]);
+        let asn_record = mmdb_map(&[
+            ("autonomous_system_number", mmdb_u32(13335)),
+            (
+                "autonomous_system_organization",
+                mmdb_str("Cloudflare\u{0007}\tInc"),
+            ),
+        ]);
+
+        let city_path = dir.path().join("test-city.mmdb");
+        let asn_path = dir.path().join("test-asn.mmdb");
+        std::fs::write(
+            &city_path,
+            build_single_record_mmdb("GeoIP2-City", &city_record),
+        )
+        .unwrap();
+        std::fs::write(
+            &asn_path,
+            build_single_record_mmdb("GeoLite2-ASN", &asn_record),
+        )
+        .unwrap();
+
+        let locator =
+            GeoLocator::new(Some(&city_path), Some(&asn_path), DEFAULT_GEO_TTL_SECS).unwrap();
+        let res = locator
+            .resolve_batch(&["1.1.1.1".to_string()], &store, &rx)
+            .await;
+        let rec = res.get("1.1.1.1").expect("mmdb lookup resolved 1.1.1.1");
+
+        assert!(
+            rec.lat.is_finite() && rec.lon.is_finite(),
+            "non-finite .mmdb coordinates must be reset to finite values, got ({}, {})",
+            rec.lat,
+            rec.lon
+        );
+        assert_eq!((rec.lat, rec.lon), (0.0, 0.0));
+        assert!(
+            serde_json::to_vec(rec).is_ok(),
+            "sanitized GeoRecord must serialize cleanly to JSON"
+        );
+        assert!(rec.country_code.chars().all(|c| !c.is_control()));
+        assert!(rec.country_code.chars().count() <= MAX_GEO_CODE_CHARS);
+        assert!(rec.country_name.chars().all(|c| !c.is_control()));
+        assert!(rec.city.chars().all(|c| !c.is_control()));
+        assert!(rec.city.chars().count() <= MAX_GEO_FIELD_CHARS);
+        assert!(rec.asn.chars().all(|c| !c.is_control()));
+
+        // Valid finite coordinates in `.mmdb` records must remain intact.
+        let finite_city = mmdb_map(&[
+            ("country", mmdb_map(&[("iso_code", mmdb_str("CH"))])),
+            (
+                "location",
+                mmdb_map(&[
+                    ("latitude", mmdb_double(47.3769)),
+                    ("longitude", mmdb_double(8.5417)),
+                ]),
+            ),
+        ]);
+        let finite_path = dir.path().join("finite-city.mmdb");
+        std::fs::write(
+            &finite_path,
+            build_single_record_mmdb("GeoIP2-City", &finite_city),
+        )
+        .unwrap();
+        let finite_locator =
+            GeoLocator::new(Some(&finite_path), None, DEFAULT_GEO_TTL_SECS).unwrap();
+        let finite_res = finite_locator
+            .resolve_batch(&["1.1.1.1".to_string()], &store, &rx)
+            .await;
+        let finite_rec = finite_res.get("1.1.1.1").unwrap();
+        assert_eq!(finite_rec.country_code, "CH");
+        assert!((finite_rec.lat - 47.3769).abs() < 1e-9);
+        assert!((finite_rec.lon - 8.5417).abs() < 1e-9);
     }
 }
