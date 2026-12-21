@@ -228,12 +228,20 @@ impl NetworkCrawler {
             .into_iter()
             .map(|n| (n.key.clone(), n))
             .collect();
-        let mut subnet_counts: HashMap<IpAddr, usize> = HashMap::with_capacity(nodes.len());
+        let mut subnet_counts: HashMap<EndpointGroup, usize> =
+            HashMap::with_capacity(nodes.len() + 1);
         for node in nodes.values() {
             if (node.net_type == "ipv4" || node.net_type == "ipv6")
                 && let Some(subnet) = clearnet_subnet_key(&node.host)
             {
-                *subnet_counts.entry(subnet).or_insert(0) += 1;
+                *subnet_counts
+                    .entry(EndpointGroup::Clearnet(subnet))
+                    .or_insert(0) += 1;
+            } else if node.net_type == "onion" {
+                *subnet_counts
+                    .entry(EndpointGroup::OnionHost(node.host.clone()))
+                    .or_insert(0) += 1;
+                *subnet_counts.entry(EndpointGroup::TotalOnion).or_insert(0) += 1;
             }
         }
         let mut new_candidates_this_cycle = 0usize;
@@ -426,6 +434,11 @@ impl NetworkCrawler {
                         entry.last_success = probe_done_now;
                     }
                     for disc in outcome.discovered {
+                        if disc.net_type == "onion"
+                            && (self.onion.is_none() || disc.port != default_port)
+                        {
+                            continue;
+                        }
                         if new_candidates_this_cycle >= MAX_NEW_CANDIDATES_PER_CYCLE {
                             break;
                         }
@@ -812,9 +825,16 @@ fn clearnet_subnet_key(host: &str) -> Option<IpAddr> {
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum EndpointGroup {
+    Clearnet(IpAddr),
+    OnionHost(String),
+    TotalOnion,
+}
+
 fn insert_candidate(
     map: &mut HashMap<String, CrawledNode>,
-    subnet_counts: &mut HashMap<IpAddr, usize>,
+    subnet_counts: &mut HashMap<EndpointGroup, usize>,
     addr: &DiscoveredAddr,
     now: u64,
     max_nodes: usize,
@@ -827,18 +847,30 @@ fn insert_candidate(
     if map.len() >= max_nodes {
         return false;
     }
-    let subnet_opt = if addr.net_type == "ipv4" || addr.net_type == "ipv6" {
-        clearnet_subnet_key(&addr.host)
-    } else {
-        None
-    };
-    if let Some(subnet) = subnet_opt
-        && subnet_counts.get(&subnet).copied().unwrap_or(0) >= MAX_ENDPOINTS_PER_SUBNET
+    if addr.net_type == "onion" {
+        let max_onion = (max_nodes / 5).max(1);
+        if subnet_counts
+            .get(&EndpointGroup::TotalOnion)
+            .copied()
+            .unwrap_or(0)
+            >= max_onion
+        {
+            return false;
+        }
+        let host_group = EndpointGroup::OnionHost(addr.host.clone());
+        if subnet_counts.get(&host_group).copied().unwrap_or(0) >= MAX_ENDPOINTS_PER_SUBNET {
+            return false;
+        }
+        *subnet_counts.entry(host_group).or_insert(0) += 1;
+        *subnet_counts.entry(EndpointGroup::TotalOnion).or_insert(0) += 1;
+    } else if (addr.net_type == "ipv4" || addr.net_type == "ipv6")
+        && let Some(subnet) = clearnet_subnet_key(&addr.host)
     {
-        return false;
-    }
-    if let Some(subnet) = subnet_opt {
-        *subnet_counts.entry(subnet).or_insert(0) += 1;
+        let group = EndpointGroup::Clearnet(subnet);
+        if subnet_counts.get(&group).copied().unwrap_or(0) >= MAX_ENDPOINTS_PER_SUBNET {
+            return false;
+        }
+        *subnet_counts.entry(group).or_insert(0) += 1;
     }
     map.insert(
         key.clone(),
@@ -1197,6 +1229,149 @@ mod tests {
                 .iter()
                 .any(|n| n.key == expected_onion_key && n.net_type == "onion"),
             "explicit .onion crawl seed must be persisted with network default port"
+        );
+    }
+
+    #[tokio::test]
+    async fn onion_gossip_cannot_exhaust_max_nodes_or_bypass_port_and_tor_filters() {
+        let mut nodes = HashMap::new();
+        let mut counts = HashMap::new();
+        let now = 1_750_000_000;
+
+        // 1. Multiple ports on the same `.onion` host must be capped at `MAX_ENDPOINTS_PER_SUBNET`.
+        let one_onion = encode_tor_v3_hostname(&[0x42; 32]).unwrap();
+        for port in 9108u16..9120u16 {
+            insert_candidate(
+                &mut nodes,
+                &mut counts,
+                &DiscoveredAddr {
+                    host: one_onion.clone(),
+                    port,
+                    net_type: "onion",
+                },
+                now,
+                1_000,
+            );
+        }
+        assert_eq!(
+            nodes.len(),
+            MAX_ENDPOINTS_PER_SUBNET,
+            "distinct ports on one .onion host must be capped at MAX_ENDPOINTS_PER_SUBNET"
+        );
+
+        // 2. Flood of distinct `.onion` hosts must not exhaust `max_nodes` and block new clearnet IPs.
+        let mut flood_nodes = HashMap::new();
+        let mut flood_counts = HashMap::new();
+        for i in 1u16..=500u16 {
+            let mut pk = [0u8; 32];
+            pk[0..2].copy_from_slice(&i.to_le_bytes());
+            pk[2] = 0x7f;
+            let host = encode_tor_v3_hostname(&pk).unwrap();
+            insert_candidate(
+                &mut flood_nodes,
+                &mut flood_counts,
+                &DiscoveredAddr {
+                    host,
+                    port: 9108,
+                    net_type: "onion",
+                },
+                now,
+                100,
+            );
+        }
+        assert!(
+            flood_nodes.len() <= 20,
+            "total .onion entries must be bounded to a fraction of max_nodes, got {}",
+            flood_nodes.len()
+        );
+        assert!(
+            insert_candidate(
+                &mut flood_nodes,
+                &mut flood_counts,
+                &DiscoveredAddr {
+                    host: "95.179.153.189".into(),
+                    port: 9108,
+                    net_type: "ipv4",
+                },
+                now,
+                100,
+            ),
+            "routable clearnet peer must still be admitted after .onion gossip flood"
+        );
+
+        // 3. When Tor probing is disabled (`onion = None`), `crawl_once` must not admit gossiped
+        //    `.onion` entries or non-default-port `.onion` gossip into `crawler.redb`.
+        let net = DcrNetwork::Simnet.currency_net();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let Some(Message::Version(v)) = read_wire(&mut sock, net).await else {
+                return;
+            };
+            write_wire(
+                &mut sock,
+                &Message::Version(MsgVersion {
+                    protocol_version: PROTOCOL_VERSION as i32,
+                    services: ServiceFlag::NODE_NETWORK,
+                    timestamp: v.timestamp,
+                    addr_you: NetAddress::default(),
+                    addr_me: NetAddress::default(),
+                    nonce: v.nonce.wrapping_add(1),
+                    user_agent: "/dcrd:2.1.7/".into(),
+                    last_block: 100,
+                    disable_relay_tx: false,
+                }),
+                net,
+            )
+            .await;
+            write_wire(&mut sock, &Message::VerAck, net).await;
+            while let Some(msg) = read_wire(&mut sock, net).await {
+                if matches!(msg, Message::GetAddr) {
+                    write_wire(
+                        &mut sock,
+                        &Message::AddrV2(MsgAddrV2 {
+                            addr_list: vec![
+                                NetAddressV2 {
+                                    timestamp: 1_750_000_000,
+                                    services: ServiceFlag::NODE_NETWORK,
+                                    addr_type: NetAddressType::TOR_V3,
+                                    encoded_addr: vec![0x33; 32],
+                                    port: DcrNetwork::Simnet.default_p2p_port(),
+                                },
+                                NetAddressV2 {
+                                    timestamp: 1_750_000_000,
+                                    services: ServiceFlag::NODE_NETWORK,
+                                    addr_type: NetAddressType::TOR_V3,
+                                    encoded_addr: vec![0x44; 32],
+                                    port: 12345,
+                                },
+                            ],
+                        }),
+                        net,
+                    )
+                    .await;
+                    break;
+                }
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let store = Arc::new(CrawlerStore::open(dir.path()).unwrap());
+        let mut cfg = CrawlerConfig::for_network(DcrNetwork::Simnet);
+        cfg.probe_timeout = Duration::from_secs(3);
+        cfg.addr_wait = Duration::from_millis(500);
+        cfg.skip_geo = true;
+        cfg.seed_peers = parse_crawl_seeds(&[peer_addr.to_string()]).unwrap();
+        // `arti_dir` and `socks5_proxy` are both `None` (Tor disabled).
+        let (crawler, _snap) = NetworkCrawler::new(cfg, Arc::clone(&store)).unwrap();
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let _ = crawler.crawl_once(&stop_rx).await;
+
+        let persisted = store.load_nodes().unwrap();
+        assert!(
+            persisted.iter().all(|n| n.net_type != "onion"),
+            "gossiped .onion addresses must not be admitted when Tor probing is disabled"
         );
     }
 }
