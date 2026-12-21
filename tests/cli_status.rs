@@ -182,3 +182,67 @@ fn rollback_subcommand_handles_missing_dir_noop_and_valid_rollback() {
         String::from_utf8_lossy(&out_noop.stderr)
     );
 }
+
+#[test]
+fn crawl_subcommand_succeeds_while_chain_store_is_locked_and_creates_no_chain_files() {
+    let bin = env!("CARGO_BIN_EXE_dcrdata");
+    let guard = TempDirGuard::new("crawl");
+
+    // 1. `dcrdata crawl` must succeed while `chain.redb` is locked by another process/handle
+    //    (e.g. `dcrdata serve --no-crawl` or `dcrdata sync`).
+    let shared_dir = guard.0.join("shared-data-dir");
+    let _held_chain_store =
+        ChainStore::open(&shared_dir, DcrNetwork::Simnet, 8 * 1024 * 1024).unwrap();
+    let out_locked = Command::new(bin)
+        .args([
+            "--network",
+            "sim",
+            "--data-dir",
+            shared_dir.to_str().unwrap(),
+            "crawl",
+            "--no-tor",
+            "--max-probes",
+            "0",
+            "--skip-geo",
+            "--once",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_locked.status.success(),
+        "crawl --once must succeed while chain.redb is locked, stderr:\n{}",
+        String::from_utf8_lossy(&out_locked.stderr)
+    );
+    assert!(shared_dir.join("crawler.redb").is_file());
+
+    // 2. Running `dcrdata crawl` on an empty crawl-only directory must create `crawler.redb`
+    //    without creating stray `chain.redb`, `blocks/`, or `spv_headers.dat` files.
+    let crawl_only = guard.0.join("crawl-only-dir");
+    let out_fresh = Command::new(bin)
+        .args([
+            "--network",
+            "sim",
+            "--data-dir",
+            crawl_only.to_str().unwrap(),
+            "crawl",
+            "--no-tor",
+            "--max-probes",
+            "0",
+            "--skip-geo",
+            "--once",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_fresh.status.success(),
+        "crawl --once on empty dir failed:\n{}",
+        String::from_utf8_lossy(&out_fresh.stderr)
+    );
+    assert!(crawl_only.join("crawler.redb").is_file());
+    assert!(
+        !crawl_only.join("chain.redb").exists(),
+        "crawl must not create chain.redb on a crawl-only directory"
+    );
+    assert!(!crawl_only.join("blocks").exists());
+    assert!(!crawl_only.join("spv_headers.dat").exists());
+}

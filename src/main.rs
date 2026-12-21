@@ -258,6 +258,77 @@ async fn main() {
         ensure_open_files_limit();
     }
 
+    if let Command::Crawl {
+        concurrency,
+        max_probes,
+        socks5,
+        no_tor,
+        crawl_seeds: _,
+        geoip_city,
+        geoip_asn,
+        skip_geo,
+        once,
+    } = cli.command
+    {
+        let crawler_store = match CrawlerStore::open(&cli.data_dir) {
+            Ok(s) => Arc::new(s),
+            Err(e) => {
+                error!("failed opening CrawlerStore: {e}");
+                std::process::exit(1);
+            }
+        };
+        let mut cfg = CrawlerConfig::for_network(cli.network);
+        cfg.max_concurrent_clearnet = concurrency.max(1);
+        cfg.max_probes_per_cycle = max_probes;
+        cfg.socks5_proxy = socks5;
+        cfg.arti_dir = (!no_tor && socks5.is_none()).then(|| cli.data_dir.join("arti"));
+        cfg.geo_city_mmdb = geoip_city;
+        cfg.geo_asn_mmdb = geoip_asn;
+        cfg.skip_geo = skip_geo;
+        cfg.seed_peers = parsed_crawl_seeds;
+
+        let (crawler, _snap) = match NetworkCrawler::new(cfg, crawler_store) {
+            Ok(pair) => pair,
+            Err(e) => {
+                error!("failed initializing NetworkCrawler: {e}");
+                std::process::exit(1);
+            }
+        };
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        spawn_shutdown_handler(shutdown_tx);
+
+        if once {
+            let snap = crawler.crawl_once(&shutdown_rx).await;
+            println!("reachable:      {}", snap.summary.total_reachable);
+            println!("discovered:     {}", snap.summary.total_discovered);
+            println!(
+                "networks:       full={} v4={} v6={} onion={}",
+                snap.summary.full_node_count,
+                snap.summary.ipv4_count,
+                snap.summary.ipv6_count,
+                snap.summary.onion_count
+            );
+            if !snap.summary.countries.is_empty() {
+                println!("top_countries:");
+                for c in snap.summary.countries.iter().take(5) {
+                    println!("  {:20} {} ({}%)", c.value, c.count, c.abs_percent);
+                }
+            }
+            if !snap.summary.user_agents.is_empty() {
+                println!("top_versions:");
+                for ua in snap.summary.user_agents.iter().take(5) {
+                    println!("  {:28} {} ({}%)", ua.value, ua.count, ua.abs_percent);
+                }
+            }
+        } else {
+            crawler.run_forever(shutdown_rx).await;
+        }
+        drop(crawler);
+        info!("databases flushed and closed cleanly");
+        return;
+    }
+
     if !matches!(cli.command, Command::Status) {
         info!(
             "opening blockchain database at {} (cache={} MiB)",
@@ -637,75 +708,7 @@ async fn main() {
             drop(engine);
             info!("databases flushed and closed cleanly");
         }
-        Command::Crawl {
-            concurrency,
-            max_probes,
-            socks5,
-            no_tor,
-            crawl_seeds: _,
-            geoip_city,
-            geoip_asn,
-            skip_geo,
-            once,
-        } => {
-            let crawler_store = match CrawlerStore::open(&cli.data_dir) {
-                Ok(s) => Arc::new(s),
-                Err(e) => {
-                    error!("failed opening CrawlerStore: {e}");
-                    std::process::exit(1);
-                }
-            };
-            let mut cfg = CrawlerConfig::for_network(cli.network);
-            cfg.max_concurrent_clearnet = concurrency.max(1);
-            cfg.max_probes_per_cycle = max_probes;
-            cfg.socks5_proxy = socks5;
-            cfg.arti_dir = (!no_tor && socks5.is_none()).then(|| cli.data_dir.join("arti"));
-            cfg.geo_city_mmdb = geoip_city;
-            cfg.geo_asn_mmdb = geoip_asn;
-            cfg.skip_geo = skip_geo;
-            cfg.seed_peers = parsed_crawl_seeds;
-
-            let (crawler, _snap) = match NetworkCrawler::new(cfg, crawler_store) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    error!("failed initializing NetworkCrawler: {e}");
-                    std::process::exit(1);
-                }
-            };
-
-            let (shutdown_tx, shutdown_rx) = watch::channel(false);
-            spawn_shutdown_handler(shutdown_tx);
-
-            if once {
-                let snap = crawler.crawl_once(&shutdown_rx).await;
-                println!("reachable:      {}", snap.summary.total_reachable);
-                println!("discovered:     {}", snap.summary.total_discovered);
-                println!(
-                    "networks:       full={} v4={} v6={} onion={}",
-                    snap.summary.full_node_count,
-                    snap.summary.ipv4_count,
-                    snap.summary.ipv6_count,
-                    snap.summary.onion_count
-                );
-                if !snap.summary.countries.is_empty() {
-                    println!("top_countries:");
-                    for c in snap.summary.countries.iter().take(5) {
-                        println!("  {:20} {} ({}%)", c.value, c.count, c.abs_percent);
-                    }
-                }
-                if !snap.summary.user_agents.is_empty() {
-                    println!("top_versions:");
-                    for ua in snap.summary.user_agents.iter().take(5) {
-                        println!("  {:28} {} ({}%)", ua.value, ua.count, ua.abs_percent);
-                    }
-                }
-            } else {
-                crawler.run_forever(shutdown_rx).await;
-            }
-            drop(crawler);
-            drop(store);
-            info!("databases flushed and closed cleanly");
-        }
+        Command::Crawl { .. } => unreachable!("handled before ChainStore::open"),
     }
 }
 
