@@ -2,7 +2,7 @@
 //! and full-node connection helpers.
 
 use std::collections::HashSet;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use dcrdata_db::DcrNetwork;
@@ -147,6 +147,23 @@ pub fn is_routable_clearnet(ip: IpAddr) -> bool {
                 return false;
             }
             true
+        }
+    }
+}
+
+/// Normalizes an [`IpAddr`] to its canonical rate-limiting / subnet-admission bucket:
+/// IPv4 addresses stay as-is, IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) unwrap to
+/// `IpAddr::V4`, and native IPv6 addresses collapse to their `/64` network prefix.
+pub fn canonical_ip_subnet(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                IpAddr::V4(v4)
+            } else {
+                let prefix = u128::from(v6) & 0xffff_ffff_ffff_ffff_0000_0000_0000_0000;
+                IpAddr::V6(Ipv6Addr::from(prefix))
+            }
         }
     }
 }
@@ -347,4 +364,26 @@ pub async fn connect_best_full_node(
         }
     }
     Err(SyncError::NoPeers)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    use super::canonical_ip_subnet;
+
+    #[test]
+    fn canonical_ip_subnet_unwraps_v4_mapped_and_masks_v6_slash_64() {
+        let v4 = IpAddr::V4(Ipv4Addr::new(95, 179, 153, 189));
+        assert_eq!(canonical_ip_subnet(v4), v4);
+
+        let mapped = IpAddr::V6("::ffff:95.179.153.189".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(canonical_ip_subnet(mapped), v4);
+
+        let v6_a = IpAddr::V6("2606:4700:4700:1111::1".parse().unwrap());
+        let v6_b = IpAddr::V6("2606:4700:4700:1111:abcd:ef01:2345:6789".parse().unwrap());
+        let expected_prefix = IpAddr::V6("2606:4700:4700:1111::".parse().unwrap());
+        assert_eq!(canonical_ip_subnet(v6_a), expected_prefix);
+        assert_eq!(canonical_ip_subnet(v6_b), expected_prefix);
+    }
 }

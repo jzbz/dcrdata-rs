@@ -827,18 +827,9 @@ async fn probe_node(
 }
 
 fn clearnet_subnet_key(host: &str) -> Option<IpAddr> {
-    let ip: IpAddr = host.parse().ok()?;
-    Some(match ip {
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                IpAddr::V4(v4)
-            } else {
-                let prefix = u128::from(v6) & 0xffff_ffff_ffff_ffff_0000_0000_0000_0000;
-                IpAddr::V6(Ipv6Addr::from(prefix))
-            }
-        }
-    })
+    host.parse::<IpAddr>()
+        .ok()
+        .map(dcrdata_sync::canonical_ip_subnet)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
