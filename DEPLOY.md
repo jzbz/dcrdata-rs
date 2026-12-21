@@ -51,7 +51,7 @@ One line handles both initial installs and upgrades:
 | `--branch <name>` | Git branch to deploy (default: `master`). |
 | `--listen <ip:port>` | Internal bind address (default: `127.0.0.1:8888`). |
 | `--data-dir <path>` | Persistent state directory (default: `/var/lib/dcrdata`). |
-| `--cache-mb <n>` | `redb` cache size in MiB (default: `1024`). |
+| `--cache-mb <n>` | `redb` cache size in MiB (default: auto-sized to ~12.5% of RAM, `128..8192`). |
 | `--extra-args "<args>"` | Extra flags passed to `dcrdata serve` (e.g. `--no-tor` or `--socks5 127.0.0.1:9050`). |
 
 ---
