@@ -1259,6 +1259,13 @@ struct RawTxJsonPayload {
     rawtx: String,
 }
 
+fn extract_form_rawtx(s: &str) -> Option<String> {
+    s.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == "rawtx").then(|| v.trim().to_string())
+    })
+}
+
 fn extract_rawtx_hex(headers: &HeaderMap, body: &Bytes) -> Result<String, &'static str> {
     let ct = headers
         .get(header::CONTENT_TYPE)
@@ -1268,14 +1275,7 @@ fn extract_rawtx_hex(headers: &HeaderMap, body: &Bytes) -> Result<String, &'stat
 
     if ct.contains("application/x-www-form-urlencoded") {
         let s = std::str::from_utf8(body).map_err(|_| "invalid UTF-8 form body")?;
-        for pair in s.split('&') {
-            if let Some((k, v)) = pair.split_once('=')
-                && k == "rawtx"
-            {
-                return Ok(v.trim().to_string());
-            }
-        }
-        return Err("missing rawtx form field");
+        return extract_form_rawtx(s).ok_or("missing rawtx form field");
     }
 
     if let Ok(parsed) = serde_json::from_slice::<RawTxJsonPayload>(body) {
@@ -1283,14 +1283,10 @@ fn extract_rawtx_hex(headers: &HeaderMap, body: &Bytes) -> Result<String, &'stat
     }
 
     // Fallback for clients that send form-encoded body without setting Content-Type.
-    if let Ok(s) = std::str::from_utf8(body) {
-        for pair in s.split('&') {
-            if let Some((k, v)) = pair.split_once('=')
-                && k == "rawtx"
-            {
-                return Ok(v.trim().to_string());
-            }
-        }
+    if let Ok(s) = std::str::from_utf8(body)
+        && let Some(v) = extract_form_rawtx(s)
+    {
+        return Ok(v);
     }
 
     Err("expected JSON {\"rawtx\":\"<hex>\"} or form rawtx=<hex>")
@@ -1368,4 +1364,53 @@ pub async fn insight_estimate_fee(Query(q): Query<EstimateFeeQuery>) -> axum::re
         out.insert("2".to_string(), json!(STANDARD_FEE_DCR_PER_KB));
     }
     Json(Value::Object(out)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Bytes;
+    use axum::http::{HeaderMap, HeaderValue, header};
+
+    use super::extract_rawtx_hex;
+
+    #[test]
+    fn extract_rawtx_hex_handles_json_explicit_form_and_fallback_form() {
+        let mut form_headers = HeaderMap::new();
+        form_headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-www-form-urlencoded; charset=UTF-8"),
+        );
+        assert_eq!(
+            extract_rawtx_hex(
+                &form_headers,
+                &Bytes::from_static(b"foo=1&rawtx= deadbeef &bar=2")
+            ),
+            Ok("deadbeef".to_string())
+        );
+        assert_eq!(
+            extract_rawtx_hex(&form_headers, &Bytes::from_static(b"foo=1&bar=2")),
+            Err("missing rawtx form field")
+        );
+        assert_eq!(
+            extract_rawtx_hex(&form_headers, &Bytes::from_static(&[0xff, 0xfe])),
+            Err("invalid UTF-8 form body")
+        );
+
+        let empty_headers = HeaderMap::new();
+        assert_eq!(
+            extract_rawtx_hex(
+                &empty_headers,
+                &Bytes::from_static(br#"{"rawtx":" 01020304 "}"#)
+            ),
+            Ok("01020304".to_string())
+        );
+        assert_eq!(
+            extract_rawtx_hex(&empty_headers, &Bytes::from_static(b"a=b&rawtx=cafebabe")),
+            Ok("cafebabe".to_string())
+        );
+        assert_eq!(
+            extract_rawtx_hex(&empty_headers, &Bytes::from_static(b"not-json-or-rawtx")),
+            Err("expected JSON {\"rawtx\":\"<hex>\"} or form rawtx=<hex>")
+        );
+    }
 }
