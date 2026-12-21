@@ -1383,6 +1383,7 @@ impl ChainStore {
             let mut overlay = BatchOverlay::default();
             let mut legacy_sbss_addrs: HashSet<AddrKey> = HashSet::new();
             let mut rolled_back_reg_txids: HashSet<[u8; 32]> = HashSet::new();
+            let mut surviving_touched_days: HashSet<u32> = HashSet::new();
 
             for h in ((target_height + 1)..=current_tip).rev() {
                 let Some(undo) = overlay.undo_log.remove_returning(h, |k| {
@@ -1518,8 +1519,10 @@ impl ChainStore {
                     daily.total_fees_atoms = daily.total_fees_atoms.saturating_sub(block_fees);
                     daily.issued_atoms = daily.issued_atoms.saturating_sub(block_issued);
                     if daily.block_count == 0 {
+                        surviving_touched_days.remove(&undo.day);
                         overlay.chart_daily.remove_blind(undo.day);
                     } else {
+                        surviving_touched_days.insert(undo.day);
                         overlay.chart_daily.insert_any(undo.day, daily);
                     }
                 }
@@ -1774,6 +1777,45 @@ impl ChainStore {
                         utxo_count: exact_utxos,
                     };
                     addr_summary_tbl.insert(ak_bytes, encode(&totals)?.as_slice())?;
+                }
+            }
+
+            let tip_day = new_tip_meta.time / 86_400;
+            if surviving_touched_days.remove(&tip_day) {
+                let tip_daily_opt = chart_daily_tbl
+                    .get(tip_day)?
+                    .map(|v| decode::<DailyStats>(v.value()))
+                    .transpose()?;
+                if let Some(mut tip_daily) = tip_daily_opt {
+                    tip_daily.last_bits = new_tip_meta.bits;
+                    tip_daily.last_sbits = new_tip_meta.sbits.max(0) as u64;
+                    tip_daily.last_pool_size = new_tip_meta.pool_size;
+                    chart_daily_tbl.insert(tip_day, encode(&tip_daily)?.as_slice())?;
+                }
+            }
+            if !surviving_touched_days.is_empty() && target_height > 0 {
+                for scan_h in (0..target_height).rev() {
+                    let Some(raw_meta) = blocks_tbl.get(scan_h)? else {
+                        continue;
+                    };
+                    let meta: BlockMeta = decode(raw_meta.value())?;
+                    drop(raw_meta);
+                    let d = meta.time / 86_400;
+                    if surviving_touched_days.remove(&d) {
+                        let daily_opt = chart_daily_tbl
+                            .get(d)?
+                            .map(|v| decode::<DailyStats>(v.value()))
+                            .transpose()?;
+                        if let Some(mut daily) = daily_opt {
+                            daily.last_bits = meta.bits;
+                            daily.last_sbits = meta.sbits.max(0) as u64;
+                            daily.last_pool_size = meta.pool_size;
+                            chart_daily_tbl.insert(d, encode(&daily)?.as_slice())?;
+                        }
+                        if surviving_touched_days.is_empty() {
+                            break;
+                        }
+                    }
                 }
             }
 

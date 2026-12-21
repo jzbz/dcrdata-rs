@@ -1997,4 +1997,62 @@ mod tests {
             store_single.debug_dump_all_tables().unwrap()
         );
     }
+
+    #[test]
+    fn rollback_refreshes_chart_daily_tip_gauges_on_surviving_days() {
+        let dir = tempdir().unwrap();
+        let net = DcrNetwork::Simnet;
+        let store = ChainStore::open(dir.path(), net, 8 * 1024 * 1024).unwrap();
+        let genesis = net.params().genesis_block.clone();
+        let alice = [0xc3; 20];
+
+        // Two blocks on the same UTC day (`1_700_006_400` and `1_700_006_700`) with distinct
+        // `bits`, `sbits`, and `pool_size`.
+        let cb1 = make_coinbase(1, p2pkh_script(alice), 50_0000_0000);
+        let mut blk1 = make_block(&genesis, 1, 1_700_006_400, 0x0001, vec![cb1], vec![]);
+        blk1.header.bits = 0x1b01_ffff;
+        blk1.header.sbits = 100_0000_0000;
+        blk1.header.pool_size = 40_000;
+
+        let mut cb2 = make_coinbase(2, p2pkh_script(alice), 50_0000_0000);
+        cb2.lock_time = 2;
+        let mut blk2 = make_block(&blk1, 2, 1_700_006_700, 0x0001, vec![cb2], vec![]);
+        blk2.header.bits = 0x1b00_ffff;
+        blk2.header.sbits = 150_0000_0000;
+        blk2.header.pool_size = 40_123;
+
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1), (2, &blk2)])
+            .unwrap();
+
+        let day = (1_700_006_400u64 / 86_400) as u32;
+        let before_rb = store
+            .list_daily_stats()
+            .unwrap()
+            .into_iter()
+            .find(|&(d, _)| d == day)
+            .unwrap()
+            .1;
+        assert_eq!(before_rb.block_count, 2);
+        assert_eq!(before_rb.last_bits, 0x1b00_ffff);
+        assert_eq!(before_rb.last_sbits, 150_0000_0000);
+        assert_eq!(before_rb.last_pool_size, 40_123);
+
+        store.rollback_to_height(1).unwrap();
+
+        let after_rb = store
+            .list_daily_stats()
+            .unwrap()
+            .into_iter()
+            .find(|&(d, _)| d == day)
+            .unwrap()
+            .1;
+        assert_eq!(after_rb.block_count, 1);
+        assert_eq!(
+            after_rb.last_bits, 0x1b01_ffff,
+            "chart_daily.last_bits must revert to surviving tip block 1 on rollback"
+        );
+        assert_eq!(after_rb.last_sbits, 100_0000_0000);
+        assert_eq!(after_rb.last_pool_size, 40_000);
+    }
 }
