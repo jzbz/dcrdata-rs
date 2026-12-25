@@ -3761,6 +3761,20 @@ assert.equal(brandEl.title, 'explorer.testnet.decredcommunity.org');
             html.contains("/public/js/theme.js?v="),
             "base.html must load external theme.js script"
         );
+        let build_ver = env!("APP_BUILD_VERSION");
+        let sha_suffix = build_ver
+            .strip_prefix(concat!(env!("CARGO_PKG_VERSION"), "-"))
+            .expect("APP_BUILD_VERSION must include -<short-sha> suffix inside git repo");
+        assert!(
+            sha_suffix.len() >= 7 && sha_suffix.bytes().all(|b| b.is_ascii_hexdigit()),
+            "unexpected git sha suffix in APP_BUILD_VERSION: {build_ver}"
+        );
+        assert!(
+            html.contains(&format!(
+                r#"<span>dcrdata-rs</span><span class="v">v{build_ver}</span>"#
+            )),
+            "sidebar must display v{build_ver}"
+        );
 
         let theme_resp = app
             .clone()

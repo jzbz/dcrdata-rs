@@ -159,7 +159,7 @@ impl AppState {
                 "https://data.dcr.pw{}",
                 crate::assets::asset_url("images/og-card.png")
             ),
-            version: env!("CARGO_PKG_VERSION"),
+            version: env!("APP_BUILD_VERSION"),
         }
     }
 }
