@@ -4,12 +4,16 @@
 //! bloat during IBD and keeps the indexed B-trees hot in RAM while still
 //! providing sub-millisecond random access to any historical block or tx.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dcroxide_wire::{BlockHeader, MsgBlock};
@@ -37,6 +41,9 @@ const CODEC_LZ4: u8 = 1;
 
 /// 5-byte on-disk record header: `[codec: u8, payload_len: u32 LE]`.
 const RECORD_HEADER_BYTES: usize = 5;
+
+/// Maximum open read-only segment file descriptors cached for random block reads.
+const MAX_CACHED_READ_FDS: usize = 16;
 
 /// Returns the exact byte offset immediately following the stored record at `ptr`.
 #[inline]
@@ -140,18 +147,17 @@ pub struct PreparedBlob {
 }
 
 impl PreparedBlob {
-    /// Compresses raw serialized block bytes with LZ4 whenever compression shrinks the payload.
-    pub fn from_raw_bytes(raw: &[u8]) -> Result<Self> {
-        let compressed = lz4_flex::block::compress(raw);
+    fn from_raw_cow(raw: Cow<'_, [u8]>) -> Result<Self> {
+        let compressed = lz4_flex::block::compress(&raw);
+        let raw_len = u32::try_from(raw.len())
+            .map_err(|_| DbError::Invariant("raw block exceeds 4 GiB".into()))?;
         let (codec, payload) = if compressed.len() < raw.len() {
             (CODEC_LZ4, compressed)
         } else {
-            (CODEC_RAW, raw.to_vec())
+            (CODEC_RAW, raw.into_owned())
         };
         let _ = u32::try_from(payload.len())
             .map_err(|_| DbError::Invariant("block payload exceeds 4 GiB".into()))?;
-        let raw_len = u32::try_from(raw.len())
-            .map_err(|_| DbError::Invariant("raw block exceeds 4 GiB".into()))?;
         Ok(Self {
             codec,
             payload,
@@ -159,10 +165,14 @@ impl PreparedBlob {
         })
     }
 
+    /// Compresses raw serialized block bytes with LZ4 whenever compression shrinks the payload.
+    pub fn from_raw_bytes(raw: &[u8]) -> Result<Self> {
+        Self::from_raw_cow(Cow::Borrowed(raw))
+    }
+
     /// Serializes and compresses a [`MsgBlock`] into a [`PreparedBlob`].
     pub fn from_block(block: &MsgBlock) -> Result<Self> {
-        let raw = block.serialize();
-        Self::from_raw_bytes(&raw)
+        Self::from_raw_cow(Cow::Owned(block.serialize()))
     }
 }
 
@@ -170,7 +180,9 @@ impl PreparedBlob {
 pub struct BlockBlobStore {
     dir: PathBuf,
     writer: Mutex<WriterState>,
+    read_fds: Mutex<VecDeque<(u32, Arc<File>)>>,
     cache: Mutex<DecodedBlockCache>,
+    sync_calls: AtomicU64,
     #[cfg(test)]
     decode_misses: AtomicUsize,
 }
@@ -210,10 +222,12 @@ impl BlockBlobStore {
                 file,
                 offset,
             }),
+            read_fds: Mutex::new(VecDeque::with_capacity(MAX_CACHED_READ_FDS)),
             cache: Mutex::new(DecodedBlockCache::new(
                 DEFAULT_BLOCK_CACHE_ENTRIES,
                 DEFAULT_BLOCK_CACHE_BYTES,
             )),
+            sync_calls: AtomicU64::new(0),
             #[cfg(test)]
             decode_misses: AtomicUsize::new(0),
         })
@@ -376,7 +390,41 @@ impl BlockBlobStore {
             .map_err(|_| DbError::Invariant("block blob writer mutex poisoned".into()))?;
         guard.file.flush()?;
         guard.file.sync_data()?;
+        self.sync_calls.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sync_count(&self) -> u64 {
+        self.sync_calls.load(Ordering::Relaxed)
+    }
+
+    fn invalidate_read_fds_from(&self, min_file_id: u32) {
+        if let Ok(mut fds) = self.read_fds.lock() {
+            fds.retain(|(id, _)| *id < min_file_id);
+        }
+    }
+
+    fn open_read_fd(&self, file_id: u32) -> Result<Arc<File>> {
+        if let Ok(mut fds) = self.read_fds.lock()
+            && let Some(pos) = fds.iter().position(|(id, _)| *id == file_id)
+            && let Some((id, file)) = fds.remove(pos)
+        {
+            fds.push_back((id, Arc::clone(&file)));
+            return Ok(file);
+        }
+        let path = segment_path(&self.dir, file_id);
+        let file = Arc::new(File::open(&path)?);
+        if let Ok(mut fds) = self.read_fds.lock() {
+            if let Some(pos) = fds.iter().position(|(id, _)| *id == file_id) {
+                fds.remove(pos);
+            }
+            if fds.len() >= MAX_CACHED_READ_FDS {
+                fds.pop_front();
+            }
+            fds.push_back((file_id, Arc::clone(&file)));
+        }
+        Ok(file)
     }
 
     /// Returns the active writer cursor `(file_id, byte_offset)`.
@@ -397,6 +445,7 @@ impl BlockBlobStore {
         if let Ok(mut cache) = self.cache.lock() {
             cache.evict_from(target_file_id, target_offset);
         }
+        self.invalidate_read_fds_from(target_file_id);
 
         let mut guard = self
             .writer
@@ -460,29 +509,51 @@ impl BlockBlobStore {
             guard.file.seek(SeekFrom::Start(target_offset))?;
         }
         guard.offset = target_offset;
+        self.invalidate_read_fds_from(target_file_id);
 
         Ok(reclaimed)
     }
 
     /// Reads and decompresses the raw block bytes at `ptr`.
     pub fn read_raw_bytes(&self, ptr: BlockBlobPtr) -> Result<Vec<u8>> {
-        let path = segment_path(&self.dir, ptr.file_id);
-        let mut file = File::open(&path)?;
-        file.seek(SeekFrom::Start(ptr.offset))?;
+        let expected_total = RECORD_HEADER_BYTES
+            .checked_add(ptr.compressed_len as usize)
+            .ok_or_else(|| DbError::Invariant("blob record size overflow".into()))?;
 
-        let mut header = [0u8; RECORD_HEADER_BYTES];
-        file.read_exact(&mut header)?;
-        let codec = header[0];
-        let stored_len = u32::from_le_bytes([header[1], header[2], header[3], header[4]]);
+        #[cfg(unix)]
+        let (codec, stored_len, payload) = {
+            let file = self.open_read_fd(ptr.file_id)?;
+            let mut record = vec![0u8; expected_total];
+            file.read_exact_at(&mut record, ptr.offset)?;
+            let codec = record[0];
+            let stored_len = u32::from_le_bytes([record[1], record[2], record[3], record[4]]);
+            let payload = record.split_off(RECORD_HEADER_BYTES);
+            (codec, stored_len, payload)
+        };
+
+        #[cfg(not(unix))]
+        let (codec, stored_len, payload) = {
+            let _ = expected_total;
+            let path = segment_path(&self.dir, ptr.file_id);
+            let mut file = File::open(&path)?;
+            file.seek(SeekFrom::Start(ptr.offset))?;
+            let mut header = [0u8; RECORD_HEADER_BYTES];
+            file.read_exact(&mut header)?;
+            let codec = header[0];
+            let stored_len = u32::from_le_bytes([header[1], header[2], header[3], header[4]]);
+            let mut payload = vec![0u8; ptr.compressed_len as usize];
+            if stored_len == ptr.compressed_len {
+                file.read_exact(&mut payload)?;
+            }
+            (codec, stored_len, payload)
+        };
+
         if stored_len != ptr.compressed_len {
             return Err(DbError::Invariant(format!(
                 "blob length mismatch at file {} offset {}: expected {}, got {}",
                 ptr.file_id, ptr.offset, ptr.compressed_len, stored_len
             )));
         }
-
-        let mut payload = vec![0u8; stored_len as usize];
-        file.read_exact(&mut payload)?;
 
         match codec {
             CODEC_RAW => Ok(payload),
@@ -831,5 +902,8 @@ mod tests {
             store.read_raw_bytes(ptr2).is_err(),
             "truncated payload must no longer be readable"
         );
+        let syncs_before = store.sync_count();
+        store.sync().unwrap();
+        assert_eq!(store.sync_count(), syncs_before + 1);
     }
 }

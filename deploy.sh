@@ -170,6 +170,10 @@ has_managed_marker() {
   grep -qF "$CADDY_MARKER" "$target_path" || grep -qF "$LEGACY_CADDY_MARKER" "$target_path"
 }
 
+is_loopback_listen() {
+  [[ "$1" =~ ^(127\.[0-9.]+|\[::1\]|localhost):[0-9]+$ ]]
+}
+
 write_dcrdata_env_file() {
   local target_path="$1"
   local do_chown="${2:-1}"
@@ -180,13 +184,20 @@ write_dcrdata_env_file() {
     return 0
   fi
 
+  local trust_proxy="false"
+  if is_loopback_listen "$LISTEN"; then
+    trust_proxy="true"
+  else
+    warn "--listen ${LISTEN} is non-loopback; setting DCRDATA_TRUST_PROXY=false so X-Real-IP cannot be spoofed directly"
+  fi
+
   cat >"$target_path" <<EOF
 ${CADDY_MARKER}
 DCRDATA_NETWORK=${NETWORK}
 DCRDATA_DATA_DIR=${DATA_DIR}
 DCRDATA_CACHE_MB=${CACHE_MB}
 DCRDATA_LISTEN=${LISTEN}
-DCRDATA_TRUST_PROXY=true
+DCRDATA_TRUST_PROXY=${trust_proxy}
 MIMALLOC_ALLOW_THP=0
 MIMALLOC_ABANDONED_RECLAIM_ON_FREE=1
 MIMALLOC_ARENA_PURGE_MULT=1
@@ -531,9 +542,6 @@ ${SITE_ADDR} {
 		header_up -X-Forwarded-For
 		header_up X-Real-IP {remote_host}
 	}
-
-	@assets path /public/*
-	header @assets Cache-Control "public, max-age=604800"
 
 	header {
 		-Server

@@ -40,6 +40,12 @@ pub struct RateLimitConfig {
     pub broadcast_rps: f64,
     /// Burst capacity for broadcast requests.
     pub broadcast_burst: f64,
+    /// Sustained requests/second for `POST /api/v1/tools/decode` and `verify-message`.
+    pub tools_rps: f64,
+    /// Burst capacity for `POST /api/v1/tools/decode` and `verify-message`.
+    pub tools_burst: f64,
+    /// Maximum concurrent `POST /api/v1/tools/decode` operations across all clients.
+    pub max_concurrent_decodes: usize,
     /// Sustained requests/second for upstream ecosystem CORS forwarders (`dcrtime`/`politeia`).
     pub proxy_rps: f64,
     /// Burst capacity for upstream ecosystem CORS forwarders.
@@ -82,6 +88,9 @@ impl Default for RateLimitConfig {
             max_concurrent_downloads: 4,
             broadcast_rps: 0.5,
             broadcast_burst: 3.0,
+            tools_rps: 2.0,
+            tools_burst: 6.0,
+            max_concurrent_decodes: 4,
             proxy_rps: 5.0,
             proxy_burst: 20.0,
             max_concurrent_proxies: 16,
@@ -264,6 +273,8 @@ pub async fn rate_limit_middleware(
     let (tier, rps, burst) = if path == "/api/v1/tools/broadcast" || path == "/insight/api/tx/send"
     {
         (2u8, limiter.cfg.broadcast_rps, limiter.cfg.broadcast_burst)
+    } else if path == "/api/v1/tools/decode" || path == "/api/v1/tools/verify-message" {
+        (6u8, limiter.cfg.tools_rps, limiter.cfg.tools_burst)
     } else if path.starts_with("/download/") {
         (3u8, limiter.cfg.download_rps, limiter.cfg.download_burst)
     } else if path.starts_with("/api/v1/dcrtime/") || path.starts_with("/api/v1/politeia/") {

@@ -20,9 +20,9 @@ use serde::Deserialize;
 use tokio::sync::Semaphore;
 
 use crate::state::{
-    AppState, Chrome, build_svg_series, difficulty_from_bits, fmt_dcr, fmt_dcr_short,
-    fmt_dcr_signed, fmt_float, fmt_int, fmt_utc, parse_exact_hash, script_kind_label, short_hash,
-    tx_kind_badge_class,
+    AppState, Chrome, WebCaches, build_svg_series, difficulty_from_bits,
+    escape_json_for_html_script, fmt_dcr, fmt_dcr_short, fmt_dcr_signed, fmt_float, fmt_int,
+    fmt_utc, parse_exact_hash, script_kind_label, short_hash, tx_kind_badge_class,
 };
 
 #[allow(clippy::inline_always, clippy::unused_self, clippy::unnecessary_wraps)]
@@ -110,18 +110,7 @@ fn not_found(state: &AppState, heading: &str, message: impl Into<String>) -> Res
 /// Safely serializes JSON for embedding inside an HTML `<script type="application/json">` block.
 pub fn json_for_html_script<T: serde::Serialize>(val: &T) -> String {
     let raw = serde_json::to_string(val).unwrap_or_else(|_| "[]".into());
-    let mut out = String::with_capacity(raw.len().saturating_add(16));
-    for ch in raw.chars() {
-        match ch {
-            '&' => out.push_str("\\u0026"),
-            '<' => out.push_str("\\u003c"),
-            '>' => out.push_str("\\u003e"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            _ => out.push(ch),
-        }
-    }
-    out
+    escape_json_for_html_script(raw)
 }
 
 fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
@@ -635,34 +624,41 @@ struct MempoolTemplate {
 }
 
 pub async fn mempool_page(State(state): State<AppState>) -> Response {
-    let mp = state.mempool.snapshot();
-    let txs: Vec<MempoolRow> = mp
-        .txs
-        .iter()
-        .map(|t| MempoolRow {
-            txid_short: short_hash(&t.txid),
-            txid: t.txid.clone(),
-            tx_kind_label: t.tx_kind_label,
-            badge_class: kind_badge_from_api_name(t.tx_kind),
-            mix_badge_label: t.mix_kind_label,
-            mix_badge_class: mix_badge_from_api_name(t.mix_kind),
-            out_dcr: fmt_dcr(t.total_out_atoms),
-            fee_dcr: fmt_dcr(t.fee_atoms),
-            size: t.size,
-            first_seen_utc: fmt_utc(t.first_seen),
-        })
-        .collect();
+    match tokio::task::spawn_blocking(move || {
+        let mp = state.mempool.snapshot();
+        let txs: Vec<MempoolRow> = mp
+            .txs
+            .iter()
+            .map(|t| MempoolRow {
+                txid_short: short_hash(&t.txid),
+                txid: t.txid.clone(),
+                tx_kind_label: t.tx_kind_label,
+                badge_class: kind_badge_from_api_name(t.tx_kind),
+                mix_badge_label: t.mix_kind_label,
+                mix_badge_class: mix_badge_from_api_name(t.mix_kind),
+                out_dcr: fmt_dcr(t.total_out_atoms),
+                fee_dcr: fmt_dcr(t.fee_atoms),
+                size: t.size,
+                first_seen_utc: fmt_utc(t.first_seen),
+            })
+            .collect();
 
-    render_html(&MempoolTemplate {
-        chrome: state.chrome("Mempool", "mempool"),
-        tx_count: mp.tx_count,
-        mix_tx_count: mp.mix_tx_count,
-        total_bytes: fmt_int(mp.total_bytes as u64),
-        total_fees: fmt_dcr(mp.total_fees_atoms),
-        vote_count: mp.vote_count,
-        ticket_count: mp.ticket_count,
-        txs,
+        render_html(&MempoolTemplate {
+            chrome: state.chrome("Mempool", "mempool"),
+            tx_count: mp.tx_count,
+            mix_tx_count: mp.mix_tx_count,
+            total_bytes: fmt_int(mp.total_bytes as u64),
+            total_fees: fmt_dcr(mp.total_fees_atoms),
+            vote_count: mp.vote_count,
+            ticket_count: mp.ticket_count,
+            txs,
+        })
     })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "mempool render failed").into_response(),
+    }
 }
 
 // ── Transaction Detail (/tx/{txid}) ──────────────────────────────────────────
@@ -1112,7 +1108,7 @@ pub async fn address_csv(
     let Ok(addr) = decode_address_v0(addr_str, state.network.params()) else {
         return (StatusCode::BAD_REQUEST, "invalid Decred address").into_response();
     };
-    let Ok(_permit) = Arc::clone(&dl_limiter.permits).try_acquire_owned() else {
+    let Ok(permit) = Arc::clone(&dl_limiter.permits).try_acquire_owned() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             "too many concurrent CSV exports",
@@ -1123,6 +1119,7 @@ pub async fn address_csv(
     let addr_key = AddrKey::from_address(&addr);
     let store = Arc::clone(&state.store);
     let Ok(csv) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let rows = store
             .list_addr_txs(&addr_key, None, 10_000)
             .unwrap_or_default();
@@ -1599,18 +1596,36 @@ struct MapTemplate {
     chrome: Chrome,
     summary: NetworkSummary,
     updated_utc: String,
-    nodes_json: String,
+    nodes_json: Arc<str>,
 }
 
-pub async fn map_page(State(state): State<AppState>) -> Response {
-    let snap = state.crawler_snap.load();
-    let nodes_json = json_for_html_script(&snap.nodes);
-    render_html(&MapTemplate {
-        chrome: state.chrome("Network Map", "map"),
-        updated_utc: fmt_utc(snap.summary.updated_at),
-        summary: snap.summary.clone(),
-        nodes_json,
+pub async fn map_page(
+    State(state): State<AppState>,
+    Extension(caches): Extension<WebCaches>,
+) -> Response {
+    let snap = state.crawler_snap.load_full();
+    if let Some((nodes_json, _, _)) = caches.try_map_payloads_cached(&snap) {
+        return render_html(&MapTemplate {
+            chrome: state.chrome("Network Map", "map"),
+            updated_utc: fmt_utc(snap.summary.updated_at),
+            summary: snap.summary.clone(),
+            nodes_json,
+        });
+    }
+    match tokio::task::spawn_blocking(move || {
+        let nodes_json = caches.map_nodes_html_json(&snap);
+        render_html(&MapTemplate {
+            chrome: state.chrome("Network Map", "map"),
+            updated_utc: fmt_utc(snap.summary.updated_at),
+            summary: snap.summary.clone(),
+            nodes_json,
+        })
     })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "map render failed").into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1858,31 +1873,16 @@ struct ApiDocsTemplate {
     example_address: String,
 }
 
-pub async fn api_docs_page(State(state): State<AppState>) -> Response {
+pub async fn api_docs_page(
+    State(state): State<AppState>,
+    Extension(caches): Extension<WebCaches>,
+) -> Response {
     let store = Arc::clone(&state.store);
     let network = state.network;
-    let (example_height, example_txid, example_address) = tokio::task::spawn_blocking(move || {
-        let tip_height = store.chain_summary().ok().and_then(|s| s.indexed_height);
-        let example_height = tip_height.map_or_else(|| "best".to_string(), |h| h.to_string());
-        let mut example_txid = String::new();
-        let mut example_address = String::new();
-        if let Some(h) = tip_height
-            && let Ok(Some(block)) = store.read_block_arc(h)
-            && let Some(tx) = block.transactions.first()
-        {
-            example_txid = tx.tx_hash().to_string();
-            for out in &tx.tx_out {
-                let (_, addr_key) = AddrKey::from_script(out.version, &out.pk_script, network);
-                if let Some(addr_str) = addr_key.and_then(|k| k.to_address_string(network)) {
-                    example_address = addr_str;
-                    break;
-                }
-            }
-        }
-        (example_height, example_txid, example_address)
-    })
-    .await
-    .unwrap_or_else(|_| ("best".to_string(), String::new(), String::new()));
+    let (example_height, example_txid, example_address) =
+        tokio::task::spawn_blocking(move || caches.api_docs_examples(&store, network))
+            .await
+            .unwrap_or_else(|_| ("best".to_string(), String::new(), String::new()));
 
     render_html(&ApiDocsTemplate {
         chrome: state.chrome("API", "api"),

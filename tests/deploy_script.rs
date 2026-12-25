@@ -71,7 +71,17 @@ LISTEN="127.0.0.1:8888"
 NETWORK_SET=0; DATA_DIR_SET=0; CACHE_MB_SET=0; LISTEN_SET=0
 write_dcrdata_env_file "{env}" "0"
 grep -q '^# Managed by dcrdata-rs deploy.sh$' "{env}"
+grep -q '^DCRDATA_TRUST_PROXY=true$' "{env}"
 grep -q '^MIMALLOC_ALLOW_THP=0$' "{env}"
+
+# Non-loopback --listen disables DCRDATA_TRUST_PROXY automatically; IPv6 loopback keeps it true
+LISTEN="0.0.0.0:8888"
+write_dcrdata_env_file "{env}" "0"
+grep -q '^DCRDATA_TRUST_PROXY=false$' "{env}"
+LISTEN="[::1]:8888"
+write_dcrdata_env_file "{env}" "0"
+grep -q '^DCRDATA_TRUST_PROXY=true$' "{env}"
+LISTEN="127.0.0.1:8888"
 
 # Managed file updates cleanly on upgrade
 CACHE_MB="2048"
@@ -132,6 +142,10 @@ grep -q '^DCRDATA_CACHE_MB=2048$' "{env}"
     assert!(
         !script_body.contains("TimeoutStopSec=30s"),
         "deploy.sh must not keep the legacy 30s TimeoutStopSec"
+    );
+    assert!(
+        !script_body.contains("header @assets Cache-Control"),
+        "deploy.sh Caddyfile must not override dcrdata-web Cache-Control on /public/*"
     );
 }
 

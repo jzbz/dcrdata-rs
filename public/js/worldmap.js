@@ -155,14 +155,15 @@
       ctx.clearRect(0, 0, W, H);
       ctx.fillStyle = light ? 'rgba(20, 48, 86, 0.22)' : 'rgba(180, 214, 255, 0.16)';
       const r = Math.max(1.2, 1.55 * Math.sqrt(k));
+      ctx.beginPath();
       for (let i = 0; i < landPts.length; i++) {
         const sx = landPts[i][0] * k + tx;
         const sy = landPts[i][1] * k + ty;
         if (sx < -4 || sx > W + 4 || sy < -4 || sy > H + 4) continue;
-        ctx.beginPath();
+        ctx.moveTo(sx + r, sy);
         ctx.arc(sx, sy, r, 0, Math.PI * 2);
-        ctx.fill();
       }
+      ctx.fill();
 
       for (let i = 0; i < markers.length; i++) {
         const m = markers[i];
@@ -184,6 +185,21 @@
       }
     }
 
+    let rafId = 0;
+    function scheduleDraw() {
+      if (rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        draw();
+      });
+    }
+    signal.addEventListener('abort', () => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    });
+
     const controls = document.createElement('div');
     controls.className = 'map-zoom';
     const zoomBy = (factor, cx, cy) => {
@@ -192,7 +208,7 @@
       tx = cx - (cx - tx) * ratio;
       ty = cy - (cy - ty) * ratio;
       k = next;
-      draw();
+      scheduleDraw();
     };
     const mkBtn = (label, fn) => {
       const b = document.createElement('button');
@@ -202,7 +218,7 @@
     };
     controls.appendChild(mkBtn('+', () => zoomBy(1.4, W / 2, H / 2)));
     controls.appendChild(mkBtn('−', () => zoomBy(1 / 1.4, W / 2, H / 2)));
-    controls.appendChild(mkBtn('↺', () => { k = 1; tx = 0; ty = 0; draw(); }));
+    controls.appendChild(mkBtn('↺', () => { k = 1; tx = 0; ty = 0; scheduleDraw(); }));
     host.appendChild(controls);
 
     host.addEventListener('wheel', (e) => {
@@ -221,7 +237,7 @@
       if (!dragging) return;
       tx = tx0 + (e.clientX - sx0);
       ty = ty0 + (e.clientY - sy0);
-      draw();
+      scheduleDraw();
     }, { signal });
     window.addEventListener('pointerup', () => {
       dragging = false;

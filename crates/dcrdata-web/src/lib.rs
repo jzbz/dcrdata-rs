@@ -24,6 +24,9 @@ pub use state::{AppState, Chrome};
 /// receives a structured JSON 413 error) while all other routes keep Axum's 2 MiB default.
 const RAW_TX_ROUTE_BODY_LIMIT: usize = state::MAX_RAW_TX_BYTES * 2 + 64 * 1024;
 
+/// Route-scoped HTTP body ceiling for `POST /api/v1/tools/verify-message` (64 KiB).
+const VERIFY_MESSAGE_ROUTE_BODY_LIMIT: usize = 64 * 1024;
+
 /// Builds the complete `dcrdata-rs` Axum [`Router`] with default rate limiting,
 /// CSP/security headers, and gzip compression.
 pub fn build_router(state: AppState) -> Router {
@@ -45,6 +48,8 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
         )
         .with_trust_proxy(rate_limit.trust_proxy);
     let dl_limiter = pages::DownloadLimiter::new(rate_limit.max_concurrent_downloads);
+    let decode_limiter = api::DecodeLimiter::new(rate_limit.max_concurrent_decodes);
+    let web_caches = state::WebCaches::default();
     let spv_relay_state = spv::SpvRelayState::new(
         rate_limit.max_concurrent_proxies,
         rate_limit.max_concurrent_spv_headers,
@@ -96,7 +101,8 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
         )
         .route(
             "/api/v1/tools/verify-message",
-            post(api::api_tool_verify_message),
+            post(api::api_tool_verify_message)
+                .layer(DefaultBodyLimit::max(VERIFY_MESSAGE_ROUTE_BODY_LIMIT)),
         )
         // Web-SPV binary endpoints & stateless ecosystem CORS forwarders
         .route("/api/v1/spv/headers.bin", get(spv::spv_headers_bin))
@@ -157,6 +163,8 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
         .route("/ws/p2p", get(spv::ws_p2p_handler))
         .layer(Extension(ws_limiter))
         .layer(Extension(dl_limiter))
+        .layer(Extension(decode_limiter))
+        .layer(Extension(web_caches))
         .layer(Extension(spv_relay_state))
         .with_state(state)
         .layer(middleware::from_fn_with_state(
@@ -3531,8 +3539,8 @@ mod tests {
             assert_eq!(err_json["error"], "transaction exceeds 4 MiB safety limit");
         }
 
-        // 3. Unrelated JSON POST routes retain Axum's 2 MiB default body limit.
-        let big_msg = "a".repeat(2 * 1024 * 1024 + 1024);
+        // 3. `verify-message` enforces a dedicated 64 KiB body limit.
+        let big_msg = "a".repeat(65 * 1024);
         let verify_resp = app
             .oneshot(
                 Request::builder()
@@ -3803,5 +3811,244 @@ assert.equal(brandEl.title, 'explorer.testnet.decredcommunity.org');
             StatusCode::BAD_REQUEST,
             "empty dcrtime body must return 400 Bad Request, not 413"
         );
+    }
+
+    #[tokio::test]
+    async fn tools_decode_verify_assets_and_caches_regression() {
+        use dcrdata_crawler::{NetworkNode, NetworkSummary};
+        use dcroxide_wire::{MsgTx, OutPoint, TxIn, TxOut, TxSerializeType};
+
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), DcrNetwork::Simnet, 8 * 1024 * 1024).unwrap());
+        let genesis = DcrNetwork::Simnet.params().genesis_block.clone();
+        store.connect_blocks_batch(&[(0, &genesis)]).unwrap();
+
+        let snap1 = NetworkSnapshot {
+            summary: NetworkSummary {
+                total_reachable: 1,
+                total_discovered: 1,
+                ipv4_count: 1,
+                ..Default::default()
+            },
+            nodes: vec![NetworkNode {
+                key: "1.2.3.4:18555".into(),
+                host: "1.2.3.4".into(),
+                port: 18555,
+                net_type: "ipv4".into(),
+                user_agent: "/dcrd:2.1.0/".into(),
+                protocol_version: 12,
+                services: 1,
+                is_full_node: true,
+                start_height: 100,
+                latency_ms: 15,
+                country_code: "US".into(),
+                country_name: "United States".into(),
+                city: "NYC".into(),
+                lat: 40.7,
+                lon: -74.0,
+                asn: "AS1".into(),
+                first_seen: 1_750_000_000,
+                last_seen: 1_750_000_000,
+                last_success: 1_750_000_000,
+            }],
+        };
+        let crawler_snap = Arc::new(ArcSwap::from_pointee(snap1));
+        let (events_tx, _) = broadcast::channel(16);
+        let state = AppState {
+            store,
+            sync_status: Arc::new(ArcSwap::from_pointee(SyncStatus::default())),
+            mempool: Arc::new(Mempool::new()),
+            broadcaster: Arc::new(TxBroadcaster::new()),
+            crawler_snap: Arc::clone(&crawler_snap),
+            events_tx,
+            shutdown: tokio::sync::watch::channel(false).1,
+            network: DcrNetwork::Simnet,
+        };
+        let app = build_router(state);
+
+        // 1. Static asset Cache-Control: immutable iff ?v= matches current hash.
+        let unversioned = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/public/css/main.css")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            unversioned
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=604800")
+        );
+        let stale = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/public/css/main.css?v=deadbeef")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            stale
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=604800")
+        );
+        let current_url = assets::asset_url("css/main.css");
+        let matched = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&current_url)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            matched
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=31536000, immutable")
+        );
+
+        // 2. Map JSON cache serves current snapshot and invalidates on Arc swap.
+        let nodes1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/map/nodes")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let parsed1: Vec<serde_json::Value> = serde_json::from_slice(
+            &axum::body::to_bytes(nodes1.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(parsed1.len(), 1);
+        crawler_snap.store(Arc::new(NetworkSnapshot::default()));
+        let nodes2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/map/nodes")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let parsed2: Vec<serde_json::Value> = serde_json::from_slice(
+            &axum::body::to_bytes(nodes2.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(parsed2.len(), 0);
+
+        // 3. Oversized base64 signature rejected before base64::decode.
+        let big_sig = "A".repeat(256);
+        let sig_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/tools/verify-message")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"address":"Ssp7J7TUmi5iPhoQnWYNGQbeGhu6V3otJcS","signature":"{big_sig}","message":"hi"}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sig_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 4. Decode truncates outputs at MAX_DECODE_OUTPUTS (2,000) and enforces tools tier rate limit.
+        let mut many_out = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: dcroxide_chainhash::Hash([0x11; 32]),
+                    index: 0,
+                    tree: 0,
+                },
+                sequence: u32::MAX,
+                value_in: -1,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: Vec::new(),
+            }],
+            tx_out: (0..2_050)
+                .map(|_| TxOut {
+                    value: 1_000,
+                    version: 0,
+                    pk_script: Vec::new(),
+                })
+                .collect(),
+            lock_time: 0,
+            expiry: 0,
+        };
+        let many_out_hex = hex::encode(many_out.serialize());
+        many_out.tx_out.clear();
+        let dec_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/tools/decode")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(r#"{{"hex":"{many_out_hex}"}}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dec_resp.status(), StatusCode::OK);
+        let dec_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(dec_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dec_json["vout_count"].as_u64(), Some(2_050));
+        assert_eq!(dec_json["outputs_truncated"].as_bool(), Some(true));
+        assert_eq!(
+            dec_json["outputs"].as_array().map(Vec::len),
+            Some(api::MAX_DECODE_OUTPUTS)
+        );
+
+        let mut saw_429 = false;
+        for _ in 0..6 {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/tools/decode")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"hex":"00"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            if r.status() == StatusCode::TOO_MANY_REQUESTS {
+                saw_429 = true;
+                break;
+            }
+        }
+        assert!(saw_429, "tools endpoints must enforce dedicated rate limit");
     }
 }

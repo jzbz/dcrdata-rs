@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dcrdata_db::{ChainStore, DcrNetwork, HeaderMeta, PowEra};
@@ -630,10 +631,31 @@ fn precompute_blake3_pow_hashes(
     out
 }
 
+async fn flush_pending_headers(
+    store: &Arc<ChainStore>,
+    pending: &mut Vec<(u32, HeaderMeta)>,
+    durable: bool,
+) -> Result<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let mut batch = std::mem::take(pending);
+    let store_bg = Arc::clone(store);
+    let returned = tokio::task::spawn_blocking(move || -> Result<Vec<(u32, HeaderMeta)>> {
+        store_bg.put_headers_batch_with_durability(&batch, durable)?;
+        batch.clear();
+        Ok(batch)
+    })
+    .await
+    .map_err(|e| SyncError::Protocol(format!("header persist task failed: {e}")))??;
+    *pending = returned;
+    Ok(())
+}
+
 /// Pulls headers from `peer` via pipelined `getheaders` until the peer is caught up,
 /// `max_headers` is reached (when `Some`), or `shutdown` triggers.
 pub async fn sync_headers_from_peer(
-    store: &ChainStore,
+    store: &Arc<ChainStore>,
     peer: &mut PeerConnection,
     max_headers: Option<u32>,
     shutdown: &watch::Receiver<bool>,
@@ -839,8 +861,7 @@ pub async fn sync_headers_from_peer(
             } else {
                 // Flush any coalesced pending headers first so fork lookup sees exact store state.
                 if !pending_store.is_empty() {
-                    store.put_headers_batch_with_durability(&pending_store, true)?;
-                    pending_store.clear();
+                    flush_pending_headers(store, &mut pending_store, true).await?;
                     headers_since_durable = 0;
                 }
                 let Some(ah) = store.get_header_height_by_hash(&first_prev)? else {
@@ -950,12 +971,19 @@ pub async fn sync_headers_from_peer(
                         dcrdata_db::MAX_UNDO_DEPTH
                     )));
                 }
-                let removed = store.truncate_headers_above(anchor_height)?;
+                let store_bg = Arc::clone(store);
+                let fork_batch = to_store;
+                let removed = tokio::task::spawn_blocking(move || -> Result<u32> {
+                    let removed = store_bg.truncate_headers_above(anchor_height)?;
+                    store_bg.put_headers_batch_with_durability(&fork_batch, true)?;
+                    Ok(removed)
+                })
+                .await
+                .map_err(|e| SyncError::Protocol(format!("header fork-switch task failed: {e}")))??;
                 session_cache.clear_chain_state();
                 warn!(
                     "switching header chain at common ancestor {anchor_height} (truncated {removed} stale headers)"
                 );
-                store.put_headers_batch_with_durability(&to_store, true)?;
                 headers_since_durable = 0;
             } else {
                 for &(h, ref meta) in &to_store {
@@ -974,8 +1002,7 @@ pub async fn sync_headers_from_peer(
                 if pending_store.len() >= HEADER_COALESCE_BATCH {
                     headers_since_durable = headers_since_durable.saturating_add(pending_store.len());
                     let durable = headers_since_durable >= HEADER_DURABLE_INTERVAL;
-                    store.put_headers_batch_with_durability(&pending_store, durable)?;
-                    pending_store.clear();
+                    flush_pending_headers(store, &mut pending_store, durable).await?;
                     if durable {
                         headers_since_durable = 0;
                     }
@@ -1004,10 +1031,12 @@ pub async fn sync_headers_from_peer(
 
     // Always persist any buffered coalesced headers and make all relaxed header commits durable.
     if !pending_store.is_empty() {
-        store.put_headers_batch_with_durability(&pending_store, true)?;
-        pending_store.clear();
+        flush_pending_headers(store, &mut pending_store, true).await?;
     } else if headers_since_durable > 0 {
-        store.flush_durable()?;
+        let store_bg = Arc::clone(store);
+        tokio::task::spawn_blocking(move || store_bg.flush_durable())
+            .await
+            .map_err(|e| SyncError::Protocol(format!("header flush task failed: {e}")))??;
     }
 
     sync_res?;

@@ -877,7 +877,7 @@ mod tests {
         let network = DcrNetwork::Simnet;
         let net = network.currency_net();
         let default_port = network.default_p2p_port();
-        let store = ChainStore::open(dir.path(), network, 8 * 1024 * 1024).unwrap();
+        let store = Arc::new(ChainStore::open(dir.path(), network, 8 * 1024 * 1024).unwrap());
 
         // 1. Protocol v11 peer sending legacy `MsgAddr`.
         let listener_v11 = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1214,7 +1214,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let network = DcrNetwork::Simnet;
         let net = network.currency_net();
-        let store = ChainStore::open(dir.path(), network, 16 * 1024 * 1024).unwrap();
+        let store = Arc::new(ChainStore::open(dir.path(), network, 16 * 1024 * 1024).unwrap());
         crate::ensure_genesis_header(&store).unwrap();
         crate::ensure_genesis_block(&store).unwrap();
 
@@ -1861,7 +1861,7 @@ mod tests {
     fn accept_broadcast_and_replace_reject_double_spend_and_verify_block_integrity_checks_body() {
         let dir = tempdir().unwrap();
         let network = DcrNetwork::Simnet;
-        let store = ChainStore::open(dir.path(), network, 8 * 1024 * 1024).unwrap();
+        let store = Arc::new(ChainStore::open(dir.path(), network, 8 * 1024 * 1024).unwrap());
         let (cb1_txid, mut prev_blk) = seed_confirmed_utxos(&store, &[100_000_000]);
 
         // Advance past Simnet coinbase maturity (16 blocks) so `accept_broadcast_tx` accepts spends.
@@ -2248,7 +2248,7 @@ mod tests {
 
         let dir = tempdir().unwrap();
         let network = DcrNetwork::Simnet;
-        let store = ChainStore::open(dir.path(), network, 8 * 1024 * 1024).unwrap();
+        let store = Arc::new(ChainStore::open(dir.path(), network, 8 * 1024 * 1024).unwrap());
         let (cb1_txid, blk1) = seed_confirmed_utxos(&store, &[50_0000_0000]);
 
         let priv_bytes = [0x55u8; 32];

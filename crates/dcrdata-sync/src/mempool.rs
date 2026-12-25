@@ -562,6 +562,7 @@ struct MempoolState {
     spent_outpoints: HashMap<(Hash, u32), Hash>,
     by_age: BTreeSet<(u64, Hash)>,
     total_bytes: usize,
+    generation: u64,
     orphans: HashMap<Hash, OrphanEntry>,
     orphans_by_parent: HashMap<Hash, Vec<Hash>>,
     orphan_order: VecDeque<Hash>,
@@ -582,6 +583,7 @@ impl MempoolState {
         self.by_age.insert((entry.first_seen, txid));
         self.total_bytes = self.total_bytes.saturating_add(entry.size);
         self.entries.insert(txid, entry);
+        self.generation = self.generation.wrapping_add(1);
     }
 
     fn remove_entry(&mut self, txid: &Hash) -> Option<Arc<MempoolEntry>> {
@@ -594,6 +596,7 @@ impl MempoolState {
                 self.spent_outpoints.remove(&key);
             }
         }
+        self.generation = self.generation.wrapping_add(1);
         Some(removed)
     }
 
@@ -1240,6 +1243,11 @@ impl Mempool {
             return (0, 0);
         };
         (guard.entries.len(), guard.total_bytes)
+    }
+
+    /// Monotonic generation counter incremented whenever mempool entries change.
+    pub fn generation(&self) -> u64 {
+        self.inner.read().map_or(0, |g| g.generation)
     }
 
     /// Builds a [`MempoolSnapshot`] containing accurate aggregate totals across the entire

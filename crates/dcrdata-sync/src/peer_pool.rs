@@ -378,8 +378,9 @@ pub async fn connect_best_full_node(
     start_height: u32,
     timeout: Duration,
 ) -> Result<(PeerConnection, ConnectedPeerInfo)> {
+    let dial_timeout = timeout.min(Duration::from_secs(5));
     for &addr in candidates {
-        match connect_peer(addr, network, start_height, timeout).await {
+        match connect_peer(addr, network, start_height, dial_timeout).await {
             Ok((conn, info)) if info.is_full_node() => {
                 info!(
                     "connected sync peer {addr} ({}, height={}, pver={}, services=0x{:x})",

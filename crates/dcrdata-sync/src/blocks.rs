@@ -26,6 +26,12 @@ const MAX_UNEXPECTED_BLOCKS_PER_CHUNK: usize = 2;
 const MAX_NON_BLOCK_FRAMES_PER_CHUNK: usize = 64;
 /// Maximum blocks committed non-durably during IBD before forcing a paired blob + `redb` fsync.
 const IBD_DURABLE_INTERVAL_BLOCKS: usize = 8_192;
+/// Maximum per-candidate TCP dial + handshake timeout so one blackholed peer does not stall a worker.
+const MAX_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Cooldown applied to a candidate peer after a dial/fetch failure before retrying it.
+const CANDIDATE_COOLDOWN: Duration = Duration::from_secs(30);
+
+type FailedPeers = Arc<std::sync::Mutex<HashMap<SocketAddr, Instant>>>;
 
 /// Tuning parameters for parallel block downloading and batch indexing.
 #[derive(Debug, Clone)]
@@ -579,6 +585,10 @@ impl LazyChunkQueue {
             .map(|&(h, _)| h))
     }
 
+    fn has_work(&mut self) -> Result<bool> {
+        Ok(self.peek_front_height()?.is_some())
+    }
+
     fn pop_front(&mut self) -> Result<Option<Vec<(u32, Hash)>>> {
         if let Some(c) = self.requeued.pop_front() {
             return Ok(Some(c));
@@ -647,11 +657,13 @@ pub(crate) async fn sync_blocks_to_height_with_hooks(
     let (tx, mut rx) = mpsc::channel::<PreparedBlock>(chan_cap);
 
     let network = store.network();
+    let failed_peers: FailedPeers = Arc::new(std::sync::Mutex::new(HashMap::new()));
     let mut handles = Vec::with_capacity(worker_count);
 
     for worker_id in 0..worker_count {
         let queue = Arc::clone(&queue);
         let candidates = candidates.clone();
+        let failed_peers = Arc::clone(&failed_peers);
         let tx = tx.clone();
         let buffered_count = Arc::clone(&buffered_count);
         let commit_horizon = Arc::clone(&commit_horizon);
@@ -664,6 +676,7 @@ pub(crate) async fn sync_blocks_to_height_with_hooks(
                 worker_id,
                 network,
                 candidates,
+                failed_peers,
                 queue,
                 tx,
                 buffered_count,
@@ -982,6 +995,7 @@ async fn download_worker(
     worker_id: usize,
     network: DcrNetwork,
     candidates: Vec<SocketAddr>,
+    failed_peers: FailedPeers,
     queue: ChunkQueue,
     tx: mpsc::Sender<PreparedBlock>,
     buffered_count: Arc<AtomicUsize>,
@@ -991,13 +1005,95 @@ async fn download_worker(
     shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut peer_idx = worker_id % candidates.len();
-    let mut conn_opt = None;
+    let mut conn_opt: Option<(SocketAddr, crate::wire_io::PeerConnection)> = None;
     let mut consecutive_failures = 0usize;
     let mut stop_rx = shutdown.clone();
+    let dial_timeout = peer_timeout.min(MAX_DIAL_TIMEOUT);
 
     loop {
         if *stop_rx.borrow_and_update() {
             return Ok(());
+        }
+
+        // Ensure we hold a live full-node connection BEFORE popping a chunk so dead candidates
+        // never pin a head-of-line chunk while dialing.
+        if conn_opt.is_none() {
+            let has_work = {
+                let mut q = queue.lock().await;
+                q.has_work()?
+            };
+            if !has_work {
+                return Ok(());
+            }
+
+            let mut connected = false;
+            let now = Instant::now();
+            let all_cooled_down = failed_peers.lock().is_ok_and(|map| {
+                candidates.iter().all(|addr| {
+                    map.get(addr)
+                        .is_some_and(|ts| now.saturating_duration_since(*ts) < CANDIDATE_COOLDOWN)
+                })
+            });
+
+            for _ in 0..candidates.len() {
+                if *stop_rx.borrow_and_update() {
+                    return Ok(());
+                }
+                let addr = candidates[peer_idx % candidates.len()];
+                peer_idx = peer_idx.wrapping_add(1);
+                if !all_cooled_down
+                    && failed_peers.lock().is_ok_and(|map| {
+                        map.get(&addr).is_some_and(|ts| {
+                            Instant::now().saturating_duration_since(*ts) < CANDIDATE_COOLDOWN
+                        })
+                    })
+                {
+                    continue;
+                }
+                let conn_res = tokio::select! {
+                    biased;
+                    () = crate::wait_for_shutdown(&mut stop_rx) => return Ok(()),
+                    res = connect_peer(addr, network, 0, dial_timeout) => res,
+                };
+                match conn_res {
+                    Ok((c, info)) if info.is_full_node() => {
+                        debug!(
+                            "worker {worker_id} connected to {addr} ({})",
+                            info.user_agent
+                        );
+                        if let Ok(mut map) = failed_peers.lock() {
+                            map.remove(&addr);
+                        }
+                        conn_opt = Some((addr, c));
+                        connected = true;
+                        break;
+                    }
+                    Ok(_) => {
+                        if let Ok(mut map) = failed_peers.lock() {
+                            map.insert(addr, Instant::now());
+                        }
+                    }
+                    Err(e) => {
+                        debug!("worker {worker_id} connect {addr} failed: {e}");
+                        if let Ok(mut map) = failed_peers.lock() {
+                            map.insert(addr, Instant::now());
+                        }
+                    }
+                }
+            }
+            if !connected {
+                consecutive_failures += 1;
+                if consecutive_failures >= 3 {
+                    warn!("worker {worker_id} could not connect to any full peer, exiting");
+                    return Ok(());
+                }
+                tokio::select! {
+                    biased;
+                    () = crate::wait_for_shutdown(&mut stop_rx) => return Ok(()),
+                    () = tokio::time::sleep(Duration::from_secs(2)) => {}
+                }
+                continue;
+            }
         }
 
         // Pop the next chunk, always allowing chunks within the active batch `commit_horizon`
@@ -1021,66 +1117,12 @@ async fn download_worker(
             return Ok(());
         };
 
-        // Ensure we hold a live full-node connection.
-        if conn_opt.is_none() {
-            let mut connected = false;
-            for _ in 0..candidates.len() {
-                if *stop_rx.borrow_and_update() {
-                    let mut q = queue.lock().await;
-                    q.requeue(chunk);
-                    return Ok(());
-                }
-                let addr = candidates[peer_idx % candidates.len()];
-                peer_idx = peer_idx.wrapping_add(1);
-                let conn_res = tokio::select! {
-                    biased;
-                    () = crate::wait_for_shutdown(&mut stop_rx) => {
-                        let mut q = queue.lock().await;
-                        q.requeue(chunk);
-                        return Ok(());
-                    }
-                    res = connect_peer(addr, network, 0, peer_timeout) => res,
-                };
-                match conn_res {
-                    Ok((c, info)) if info.is_full_node() => {
-                        debug!(
-                            "worker {worker_id} connected to {addr} ({})",
-                            info.user_agent
-                        );
-                        conn_opt = Some(c);
-                        connected = true;
-                        break;
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        debug!("worker {worker_id} connect {addr} failed: {e}");
-                    }
-                }
-            }
-            if !connected {
-                consecutive_failures += 1;
-                {
-                    let mut q = queue.lock().await;
-                    q.requeue(chunk);
-                }
-                if consecutive_failures >= 3 {
-                    warn!("worker {worker_id} could not connect to any full peer, exiting");
-                    return Ok(());
-                }
-                tokio::select! {
-                    biased;
-                    () = crate::wait_for_shutdown(&mut stop_rx) => return Ok(()),
-                    () = tokio::time::sleep(Duration::from_secs(2)) => {}
-                }
-                continue;
-            }
-        }
-
-        let Some(conn) = conn_opt.as_mut() else {
+        let Some((peer_addr, conn)) = conn_opt.as_mut() else {
             let mut q = queue.lock().await;
             q.requeue(chunk);
             continue;
         };
+        let peer_addr = *peer_addr;
 
         match fetch_chunk(conn, &chunk, network, peer_timeout, &shutdown).await {
             Ok(downloaded) => {
@@ -1101,6 +1143,9 @@ async fn download_worker(
             Err(e) => {
                 debug!("worker {worker_id} chunk download failed: {e}");
                 conn_opt = None;
+                if let Ok(mut map) = failed_peers.lock() {
+                    map.insert(peer_addr, Instant::now());
+                }
                 consecutive_failures += 1;
                 {
                     let mut q = queue.lock().await;

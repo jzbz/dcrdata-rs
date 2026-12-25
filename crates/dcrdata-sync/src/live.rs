@@ -158,9 +158,11 @@ impl TxBroadcaster {
     pub fn queue_broadcast(&self, tx: MsgTx) -> Hash {
         let txid = tx.tx_hash();
         let now = Instant::now();
+        let mut is_new = true;
         if let Ok(mut guard) = self.pending.write() {
             guard.prune_expired(now);
-            if !guard.txs.contains_key(&txid) {
+            is_new = !guard.txs.contains_key(&txid);
+            if is_new {
                 while guard.order.len() >= MAX_PENDING_BROADCASTS {
                     if let Some(oldest) = guard.order.pop_front() {
                         guard.txs.remove(&oldest);
@@ -170,7 +172,9 @@ impl TxBroadcaster {
             }
             guard.txs.insert(txid, (tx, now));
         }
-        let _ = self.announce_tx.send(txid);
+        if is_new {
+            let _ = self.announce_tx.send(txid);
+        }
         txid
     }
 

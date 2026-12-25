@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dcroxide_chainhash::Hash;
@@ -388,6 +389,8 @@ type DailyMixCache = Mutex<Option<(DailyMixCacheKey, Arc<Vec<(u32, DailyMixStats
 pub struct ChainStore {
     db: Database,
     blobs: BlockBlobStore,
+    blobs_dirty: AtomicBool,
+    write_gen: AtomicU64,
     spv_headers: Mutex<File>,
     daily_stats_cache: DailyStatsCache,
     daily_mix_cache: DailyMixCache,
@@ -417,6 +420,8 @@ impl ChainStore {
         let store = Self {
             db,
             blobs,
+            blobs_dirty: AtomicBool::new(false),
+            write_gen: AtomicU64::new(0),
             spv_headers: Mutex::new(spv_headers),
             daily_stats_cache: Mutex::new(None),
             daily_mix_cache: Mutex::new(None),
@@ -425,6 +430,32 @@ impl ChainStore {
         store.init_tables()?;
         store.reconcile_blob_tail()?;
         Ok(store)
+    }
+
+    /// Monotonic generation incremented after committed state mutations for cache invalidation.
+    #[inline]
+    pub fn write_generation(&self) -> u64 {
+        self.write_gen.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn bump_write_gen(&self) {
+        self.write_gen.fetch_add(1, Ordering::Release);
+    }
+
+    /// Fsyncs the active block blob segment whenever preceding relaxed (`Durability::None`)
+    /// block batches left un-fsynced blob records that a durable `redb` commit would persist.
+    fn sync_blobs_if_dirty(&self) -> Result<()> {
+        if self.blobs_dirty.load(Ordering::Acquire) {
+            self.blobs.sync()?;
+            self.blobs_dirty.store(false, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn blob_sync_count(&self) -> u64 {
+        self.blobs.sync_count()
     }
 
     /// Reads chain and StakeShuffle mixing status metadata from `chain.redb` strictly
@@ -650,14 +681,19 @@ impl ChainStore {
             let summary_bytes = encode_into(&summary, &mut scratch)?;
             meta.insert(META_KEY_SUMMARY, summary_bytes)?;
         }
+        if durable {
+            self.sync_blobs_if_dirty()?;
+        }
         txn.commit()?;
+        self.bump_write_gen();
         Ok(())
     }
 
     /// Commits an empty durable `redb` write transaction, making all preceding relaxed
-    /// (`Durability::None`) header commits durable on disk.
+    /// (`Durability::None`) header commits (and any dirty block blobs) durable on disk.
     pub fn flush_durable(&self) -> Result<()> {
         let txn = self.db.begin_write()?;
+        self.sync_blobs_if_dirty()?;
         txn.commit()?;
         Ok(())
     }
@@ -666,8 +702,9 @@ impl ChainStore {
     /// transaction so all preceding relaxed (`Durability::None`) block commits and their
     /// referenced blobs are durable on disk.
     pub fn flush_durable_with_blobs(&self) -> Result<()> {
-        self.blobs.sync()?;
         let txn = self.db.begin_write()?;
+        self.blobs.sync()?;
+        self.blobs_dirty.store(false, Ordering::Release);
         txn.commit()?;
         Ok(())
     }
@@ -706,7 +743,9 @@ impl ChainStore {
                 meta.insert(META_KEY_SUMMARY, encode(&summary)?.as_slice())?;
             }
         }
+        self.sync_blobs_if_dirty()?;
         txn.commit()?;
+        self.bump_write_gen();
         Ok(removed)
     }
 
@@ -837,6 +876,9 @@ impl ChainStore {
             let blob_ptrs = self.blobs.append_prepared_refs(&blob_refs)?;
             if durable {
                 self.blobs.sync()?;
+                self.blobs_dirty.store(false, Ordering::Release);
+            } else {
+                self.blobs_dirty.store(true, Ordering::Release);
             }
 
             let mut txn = self.db.begin_write()?;
@@ -1360,6 +1402,7 @@ impl ChainStore {
                 (summary, confirmed_txids)
             };
             txn.commit()?;
+            self.bump_write_gen();
             Ok((final_summary, confirmed_txids))
         })();
 
@@ -1890,7 +1933,9 @@ impl ChainStore {
             }
             summary
         };
+        self.sync_blobs_if_dirty()?;
         txn.commit()?;
+        self.bump_write_gen();
         self.truncate_spv_headers_to(target_height);
         let _ = self.reconcile_blob_tail();
         Ok(final_summary)
@@ -3221,7 +3266,9 @@ impl ChainStore {
             )?;
             meta_tbl.insert(META_KEY_MIXING_BACKFILLED, encode(&tip_h)?.as_slice())?;
         }
+        self.sync_blobs_if_dirty()?;
         txn.commit()?;
+        self.bump_write_gen();
 
         tracing::info!(
             "StakeShuffle mixing backfill complete in {:.1}s across {} blocks: {} mixes, {} splits, {} mixed UTXOs ({} DCR anonymity set)",
@@ -6107,5 +6154,48 @@ mod sbss_tests {
         store.connect_blocks_batch(&[(4, &alt4)]).unwrap();
         let got4 = store.read_raw_headers_batch(4, 1).unwrap();
         assert_eq!(got4.as_slice(), &alt4.header.serialize());
+    }
+
+    #[test]
+    fn durable_header_commit_flushes_dirty_block_blobs() {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024).unwrap();
+        let genesis = DcrNetwork::Mainnet.params().genesis_block.clone();
+        let gen_hash = genesis.header.block_hash();
+        let prepared = PreparedBlock::new(0, genesis.clone(), *gen_hash.as_bytes(), None).unwrap();
+
+        // Non-durable block connect marks blobs dirty without fsyncing yet.
+        store
+            .connect_prepared_blocks_batch(&[prepared], false, false)
+            .unwrap();
+        assert_eq!(store.blob_sync_count(), 0);
+
+        // A subsequent durable header commit must fsync dirty block blobs before redb commits.
+        let hdr = HeaderMeta {
+            height: 0,
+            hash: *gen_hash.as_bytes(),
+            prev_hash: *genesis.header.prev_block.as_bytes(),
+            merkle_root: *genesis.header.merkle_root.as_bytes(),
+            stake_root: *genesis.header.stake_root.as_bytes(),
+            version: genesis.header.version,
+            time: genesis.header.timestamp,
+            bits: genesis.header.bits,
+            sbits: genesis.header.sbits,
+            pool_size: genesis.header.pool_size,
+            voters: genesis.header.voters,
+            fresh_stake: genesis.header.fresh_stake,
+            revocations: genesis.header.revocations,
+            stake_version: genesis.header.stake_version,
+            vote_bits: genesis.header.vote_bits,
+            size: genesis.header.size,
+            pow_era: PowEra::Blake256,
+            chain_work: [0u8; 32],
+        };
+        store.put_headers_batch(&[(0, hdr)]).unwrap();
+        assert_eq!(store.blob_sync_count(), 1);
+
+        // Once clean, another durable commit must not perform redundant blob fsyncs.
+        store.flush_durable().unwrap();
+        assert_eq!(store.blob_sync_count(), 1);
     }
 }

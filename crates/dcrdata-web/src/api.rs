@@ -5,6 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -26,25 +27,51 @@ use serde_json::json;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 
 use crate::state::{
-    AppState, RawTxDecodeError, decode_raw_tx_hex, difficulty_from_bits, fmt_dcr, parse_exact_hash,
+    AppState, RawTxDecodeError, WebCaches, decode_raw_tx_hex, difficulty_from_bits, fmt_dcr,
+    parse_exact_hash,
 };
 
 /// Prefix written before every signed Decred message (`wallet/wallet.go`).
 const SIGNED_MESSAGE_MAGIC: &str = "Decred Signed Message:\n";
 
-/// Serializes a borrowed value directly to an `application/json` response without cloning.
-fn json_ref<T: Serialize>(val: &T) -> Response {
-    match serde_json::to_vec(val) {
-        Ok(bytes) => (
-            [(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            )],
-            bytes,
-        )
-            .into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+/// Maximum number of transaction outputs materialized in a `POST /api/v1/tools/decode` response.
+pub const MAX_DECODE_OUTPUTS: usize = 2_000;
+
+/// Maximum base64 length accepted for a 65-byte compact message signature (88 chars + headroom).
+const MAX_VERIFY_SIG_BASE64_LEN: usize = 128;
+
+/// Bounds concurrent blocking `/api/v1/tools/decode` operations across all HTTP clients.
+#[derive(Clone)]
+pub struct DecodeLimiter {
+    permits: Arc<Semaphore>,
+}
+
+impl DecodeLimiter {
+    /// Creates a new [`DecodeLimiter`] allowing up to `max_concurrent` active decodes.
+    pub fn new(max_concurrent: usize) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(max_concurrent.max(1))),
+        }
     }
+}
+
+async fn run_blocking(f: impl FnOnce() -> Response + Send + 'static) -> Response {
+    match tokio::task::spawn_blocking(f).await {
+        Ok(resp) => resp,
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "worker task failed").into_response(),
+    }
+}
+
+/// Returns pre-serialized JSON bytes with `application/json` content type without copying.
+fn json_bytes_response(bytes: Bytes) -> Response {
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        bytes,
+    )
+        .into_response()
 }
 
 /// `GET /api/v1` — machine-readable index of available API endpoints.
@@ -447,31 +474,40 @@ pub async fn api_address(State(state): State<AppState>, Path(addr_str): Path<Str
 }
 
 /// `GET /api/v1/mempool`
-pub async fn api_mempool(State(state): State<AppState>) -> Response {
-    let snap = state.mempool.snapshot();
-    json_ref(&snap)
+pub async fn api_mempool(
+    State(state): State<AppState>,
+    Extension(caches): Extension<WebCaches>,
+) -> Response {
+    let mp_gen = state.mempool.generation();
+    if let Some(bytes) = caches.try_mempool_api_json_cached(mp_gen) {
+        return json_bytes_response(bytes);
+    }
+    run_blocking(move || json_bytes_response(caches.mempool_api_json(&state.mempool))).await
 }
 
 /// `GET /api/v1/staking`
 pub async fn api_staking(State(state): State<AppState>) -> Response {
-    let summary = state.store.chain_summary().unwrap_or_default();
-    let params = state.network.params();
-    let target_pool = u32::from(params.ticket_pool_size) * u32::from(params.tickets_per_block);
-    Json(json!({
-        "indexed_height": summary.indexed_height,
-        "ticket_price_atoms": summary.current_sbits,
-        "ticket_price_dcr": fmt_dcr(summary.current_sbits),
-        "pool_size": summary.current_pool_size,
-        "target_pool_size": target_pool,
-        "stake_version": summary.current_stake_version,
-        "total_tickets": summary.total_tickets,
-        "total_votes": summary.total_votes,
-        "total_revocations": summary.total_revocations,
-        "stake_diff_window_size": params.stake_diff_window_size,
-        "ticket_maturity": params.ticket_maturity,
-        "ticket_expiry": params.ticket_expiry,
-    }))
-    .into_response()
+    run_blocking(move || {
+        let summary = state.store.chain_summary().unwrap_or_default();
+        let params = state.network.params();
+        let target_pool = u32::from(params.ticket_pool_size) * u32::from(params.tickets_per_block);
+        Json(json!({
+            "indexed_height": summary.indexed_height,
+            "ticket_price_atoms": summary.current_sbits,
+            "ticket_price_dcr": fmt_dcr(summary.current_sbits),
+            "pool_size": summary.current_pool_size,
+            "target_pool_size": target_pool,
+            "stake_version": summary.current_stake_version,
+            "total_tickets": summary.total_tickets,
+            "total_votes": summary.total_votes,
+            "total_revocations": summary.total_revocations,
+            "stake_diff_window_size": params.stake_diff_window_size,
+            "ticket_maturity": params.ticket_maturity,
+            "ticket_expiry": params.ticket_expiry,
+        }))
+        .into_response()
+    })
+    .await
 }
 
 /// `GET /api/v1/privacy`
@@ -590,65 +626,80 @@ pub async fn api_privacy(State(state): State<AppState>) -> Response {
 
 /// `GET /api/v1/treasury`
 pub async fn api_treasury(State(state): State<AppState>) -> Response {
-    let summary = state.store.chain_summary().unwrap_or_default();
-    let events: Vec<_> = state
-        .store
-        .list_treasury_events(100)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|ev| {
-            json!({
-                "height": ev.height,
-                "tx_index": ev.tx_index,
-                "txid": Hash(ev.txid).to_string(),
-                "kind": ev.kind.label(),
-                "amount_atoms": ev.amount_atoms,
-                "amount_dcr": fmt_dcr(ev.amount_atoms),
-                "fee_atoms": ev.fee_atoms,
+    run_blocking(move || {
+        let summary = state.store.chain_summary().unwrap_or_default();
+        let events: Vec<_> = state
+            .store
+            .list_treasury_events(100)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|ev| {
+                json!({
+                    "height": ev.height,
+                    "tx_index": ev.tx_index,
+                    "txid": Hash(ev.txid).to_string(),
+                    "kind": ev.kind.label(),
+                    "amount_atoms": ev.amount_atoms,
+                    "amount_dcr": fmt_dcr(ev.amount_atoms),
+                    "fee_atoms": ev.fee_atoms,
+                })
             })
-        })
-        .collect();
-    Json(json!({
-        "indexed_height": summary.indexed_height,
-        "balance_atoms": summary.treasury_balance_atoms,
-        "balance_dcr": fmt_dcr(summary.treasury_balance_atoms),
-        "tbase_inflow_atoms": summary.treasury_tbase_atoms,
-        "tadd_inflow_atoms": summary.treasury_tadd_atoms,
-        "tspend_payout_atoms": summary.treasury_tspend_atoms,
-        "tbase_count": summary.treasury_tbase_count,
-        "tadd_count": summary.treasury_tadd_count,
-        "tspend_count": summary.treasury_tspend_count,
-        "recent_events": events,
-    }))
-    .into_response()
+            .collect();
+        Json(json!({
+            "indexed_height": summary.indexed_height,
+            "balance_atoms": summary.treasury_balance_atoms,
+            "balance_dcr": fmt_dcr(summary.treasury_balance_atoms),
+            "tbase_inflow_atoms": summary.treasury_tbase_atoms,
+            "tadd_inflow_atoms": summary.treasury_tadd_atoms,
+            "tspend_payout_atoms": summary.treasury_tspend_atoms,
+            "tbase_count": summary.treasury_tbase_count,
+            "tadd_count": summary.treasury_tadd_count,
+            "tspend_count": summary.treasury_tspend_count,
+            "recent_events": events,
+        }))
+        .into_response()
+    })
+    .await
 }
 
 /// `GET /api/v1/agendas`
-pub async fn api_agendas(State(state): State<AppState>) -> Response {
-    let list = state.store.agenda_summaries().unwrap_or_default();
-    json_ref(&list)
+pub async fn api_agendas(
+    State(state): State<AppState>,
+    Extension(caches): Extension<WebCaches>,
+) -> Response {
+    run_blocking(move || json_bytes_response(caches.agendas_api_json(&state.store))).await
 }
 
 /// `GET /api/v1/map/summary`
-pub async fn api_map_summary(State(state): State<AppState>) -> Response {
-    let snap = state.crawler_snap.load();
-    json_ref(&snap.summary)
+pub async fn api_map_summary(
+    State(state): State<AppState>,
+    Extension(caches): Extension<WebCaches>,
+) -> Response {
+    let snap = state.crawler_snap.load_full();
+    if let Some((_, _, summary)) = caches.try_map_payloads_cached(&snap) {
+        return json_bytes_response(summary);
+    }
+    run_blocking(move || json_bytes_response(caches.map_summary_api_json(&snap))).await
 }
 
 /// `GET /api/v1/map/nodes`
-pub async fn api_map_nodes(State(state): State<AppState>) -> Response {
-    let snap = state.crawler_snap.load();
-    json_ref(&snap.nodes)
+pub async fn api_map_nodes(
+    State(state): State<AppState>,
+    Extension(caches): Extension<WebCaches>,
+) -> Response {
+    let snap = state.crawler_snap.load_full();
+    if let Some((_, nodes, _)) = caches.try_map_payloads_cached(&snap) {
+        return json_bytes_response(nodes);
+    }
+    run_blocking(move || json_bytes_response(caches.map_nodes_api_json(&snap))).await
 }
 
 /// `GET /api/v1/charts`
-pub async fn api_charts(State(state): State<AppState>) -> Response {
-    let store = Arc::clone(&state.store);
-    let daily =
-        tokio::task::spawn_blocking(move || store.list_daily_stats_arc().unwrap_or_default())
-            .await
-            .unwrap_or_default();
-    json_ref(&*daily)
+pub async fn api_charts(
+    State(state): State<AppState>,
+    Extension(caches): Extension<WebCaches>,
+) -> Response {
+    run_blocking(move || json_bytes_response(caches.charts_api_json(&state.store))).await
 }
 
 // ── Protocol Tools APIs ──────────────────────────────────────────────────────
@@ -658,56 +709,102 @@ pub struct HexPayload {
     hex: String,
 }
 
+#[derive(Serialize)]
+struct DecodedTxOutput {
+    vout: usize,
+    value_atoms: u64,
+    value_dcr: String,
+    script_version: u16,
+    script_kind: &'static str,
+    address: Option<String>,
+    script_hex: String,
+}
+
+#[derive(Serialize)]
+struct DecodedTxVote {
+    vote_version: u32,
+    vote_bits: u16,
+}
+
+#[derive(Serialize)]
+struct DecodedTxResponse {
+    txid: String,
+    version: u16,
+    ser_type: String,
+    tx_kind: &'static str,
+    tx_kind_label: &'static str,
+    lock_time: u32,
+    expiry: u32,
+    size: usize,
+    vin_count: usize,
+    vout_count: usize,
+    outputs_truncated: bool,
+    outputs: Vec<DecodedTxOutput>,
+    vote: Option<DecodedTxVote>,
+}
+
 /// `POST /api/v1/tools/decode` — decodes a raw hex Decred transaction.
 pub async fn api_tool_decode(
     State(state): State<AppState>,
+    Extension(decode_limiter): Extension<DecodeLimiter>,
     Json(body): Json<HexPayload>,
 ) -> Response {
+    let Ok(permit) = Arc::clone(&decode_limiter.permits).try_acquire_owned() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "too many concurrent transaction decode requests" })),
+        )
+            .into_response();
+    };
     let network = state.network;
     let Ok(res) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let (tx, bytes) = decode_raw_tx_hex(&body.hex, false)?;
         let kind = classify_standalone_tx(&tx);
-        let outputs: Vec<_> = tx
+        let vout_count = tx.tx_out.len();
+        let outputs_truncated = vout_count > MAX_DECODE_OUTPUTS;
+        let outputs: Vec<DecodedTxOutput> = tx
             .tx_out
             .iter()
+            .take(MAX_DECODE_OUTPUTS)
             .enumerate()
             .map(|(i, o)| {
                 let (script_kind, addr_key) =
                     AddrKey::from_script(o.version, &o.pk_script, network);
                 let address = addr_key.and_then(|k| k.to_address_string(network));
                 let atoms = o.value.max(0) as u64;
-                json!({
-                    "vout": i,
-                    "value_atoms": atoms,
-                    "value_dcr": fmt_dcr(atoms),
-                    "script_version": o.version,
-                    "script_kind": script_kind.label(),
-                    "address": address,
-                    "script_hex": hex::encode(&o.pk_script),
-                })
+                DecodedTxOutput {
+                    vout: i,
+                    value_atoms: atoms,
+                    value_dcr: fmt_dcr(atoms),
+                    script_version: o.version,
+                    script_kind: script_kind.label(),
+                    address,
+                    script_hex: hex::encode(&o.pk_script),
+                }
             })
             .collect();
 
-        let vote_meta = (kind == TxKind::Vote).then(|| {
-            json!({
-                "vote_version": dcroxide_stake::ssgen_version(&tx),
-                "vote_bits": dcroxide_stake::ssgen_vote_bits(&tx),
-            })
+        let vote = (kind == TxKind::Vote).then(|| DecodedTxVote {
+            vote_version: dcroxide_stake::ssgen_version(&tx),
+            vote_bits: dcroxide_stake::ssgen_vote_bits(&tx),
         });
 
-        Ok::<_, RawTxDecodeError>(json!({
-            "txid": tx.tx_hash().to_string(),
-            "version": tx.version,
-            "ser_type": format!("{:?}", tx.ser_type),
-            "tx_kind": kind.api_name(),
-            "tx_kind_label": kind.label(),
-            "lock_time": tx.lock_time,
-            "expiry": tx.expiry,
-            "size": bytes.len(),
-            "vin_count": tx.tx_in.len(),
-            "outputs": outputs,
-            "vote": vote_meta,
-        }))
+        Ok::<_, RawTxDecodeError>(DecodedTxResponse {
+            txid: tx.tx_hash().to_string(),
+            version: tx.version,
+            ser_type: format!("{:?}", tx.ser_type),
+            tx_kind: kind.api_name(),
+            tx_kind_label: kind.label(),
+            lock_time: tx.lock_time,
+            expiry: tx.expiry,
+            size: bytes.len(),
+            vin_count: tx.tx_in.len(),
+            vout_count,
+            outputs_truncated,
+            outputs,
+            vote,
+        })
     })
     .await
     else {
@@ -803,8 +900,15 @@ pub async fn api_tool_verify_message(
             )
                 .into_response();
         };
-        let Ok(sig_bytes) = base64::engine::general_purpose::STANDARD.decode(body.signature.trim())
-        else {
+        let sig_trimmed = body.signature.trim();
+        if sig_trimmed.len() > MAX_VERIFY_SIG_BASE64_LEN {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "signature exceeds maximum length" })),
+            )
+                .into_response();
+        }
+        let Ok(sig_bytes) = base64::engine::general_purpose::STANDARD.decode(sig_trimmed) else {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "error": "invalid base64 signature" })),

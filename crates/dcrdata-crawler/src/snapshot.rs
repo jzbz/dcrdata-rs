@@ -141,10 +141,11 @@ pub fn build_snapshot<S: std::hash::BuildHasher>(
         if !asn.is_empty() {
             *asn_counts.entry(asn.clone()).or_insert(0) += 1;
         }
-        let ua_label = if n.user_agent.is_empty() {
+        let user_agent = dcrdata_sync::sanitize_peer_str(&n.user_agent, 128);
+        let ua_label = if user_agent.is_empty() {
             "Unknown".to_string()
         } else {
-            n.user_agent.clone()
+            user_agent.clone()
         };
         *ua_counts.entry(ua_label).or_insert(0) += 1;
 
@@ -153,7 +154,7 @@ pub fn build_snapshot<S: std::hash::BuildHasher>(
             host: n.host.clone(),
             port: n.port,
             net_type: n.net_type.clone(),
-            user_agent: n.user_agent.clone(),
+            user_agent,
             protocol_version: n.protocol_version,
             services: n.services,
             is_full_node: n.has_node_network,

@@ -1,11 +1,12 @@
 //! Shared web server state and formatting/SVG helpers for `dcrdata-rs`.
 
 use std::fmt::Write as _;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 
 use arc_swap::ArcSwap;
+use axum::body::Bytes;
 use dcrdata_crawler::NetworkSnapshot;
-use dcrdata_db::{ChainStore, DcrNetwork, ScriptKind, TxKind};
+use dcrdata_db::{AddrKey, ChainStore, DcrNetwork, ScriptKind, TxKind};
 use dcrdata_sync::{LiveEvent, Mempool, SyncStatus, TxBroadcaster};
 use dcroxide_chainhash::Hash;
 use dcroxide_wire::{MsgTx, TxSerializeType};
@@ -161,6 +162,308 @@ impl AppState {
             ),
             version: env!("APP_BUILD_VERSION"),
         }
+    }
+}
+
+/// Escapes already-serialized JSON so it is safe to embed inside an HTML
+/// `<script type="application/json">` tag without an extra serialization pass.
+pub fn escape_json_for_html_script(raw: String) -> String {
+    if !raw.bytes().any(|b| matches!(b, b'&' | b'<' | b'>' | 0xe2)) {
+        return raw;
+    }
+    let mut out = String::with_capacity(raw.len() + 64);
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("\\u0026"),
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+struct CachedMapPayloads {
+    snapshot: Arc<NetworkSnapshot>,
+    nodes_html_json: Arc<str>,
+    api_nodes_json: Bytes,
+    api_summary_json: Bytes,
+}
+
+struct CachedApiDocsExamples {
+    indexed_height: Option<u32>,
+    indexed_hash: [u8; 32],
+    network: DcrNetwork,
+    example_height: String,
+    example_txid: String,
+    example_address: String,
+}
+
+/// Cache slot paired with a per-slot miss coalescing mutex so concurrent readers
+/// on a generation bump do not stampede into duplicate DB scans or JSON encodes.
+struct CoalescedSlot<T> {
+    value: RwLock<Option<T>>,
+    build_lock: Mutex<()>,
+}
+
+impl<T> Default for CoalescedSlot<T> {
+    fn default() -> Self {
+        Self {
+            value: RwLock::new(None),
+            build_lock: Mutex::new(()),
+        }
+    }
+}
+
+#[derive(Default)]
+struct WebCachesInner {
+    map_cache: CoalescedSlot<CachedMapPayloads>,
+    mempool_api: CoalescedSlot<(u64, Bytes)>,
+    agendas_api: CoalescedSlot<(u64, Bytes)>,
+    charts_api: CoalescedSlot<(u64, Bytes)>,
+    api_docs_examples: CoalescedSlot<CachedApiDocsExamples>,
+}
+
+/// Router-scoped response caches invalidated by [`ChainStore::write_generation`],
+/// [`Mempool::generation`], and `Arc::ptr_eq` on immutable [`NetworkSnapshot`] instances.
+#[derive(Clone, Default)]
+pub struct WebCaches(Arc<WebCachesInner>);
+
+impl WebCaches {
+    /// Fast-path lookup for cached map JSON payloads matching `snap` by pointer identity.
+    pub fn try_map_payloads_cached(
+        &self,
+        snap: &Arc<NetworkSnapshot>,
+    ) -> Option<(Arc<str>, Bytes, Bytes)> {
+        let guard = self.0.map_cache.value.read().ok()?;
+        let entry = guard.as_ref()?;
+        if Arc::ptr_eq(&entry.snapshot, snap) {
+            Some((
+                Arc::clone(&entry.nodes_html_json),
+                entry.api_nodes_json.clone(),
+                entry.api_summary_json.clone(),
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn map_payloads(&self, snap: &Arc<NetworkSnapshot>) -> (Arc<str>, Bytes, Bytes) {
+        if let Some(hit) = self.try_map_payloads_cached(snap) {
+            return hit;
+        }
+        let _build = self
+            .0
+            .map_cache
+            .build_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hit) = self.try_map_payloads_cached(snap) {
+            return hit;
+        }
+        let raw_nodes = serde_json::to_string(&snap.nodes).unwrap_or_else(|_| "[]".to_string());
+        let api_nodes_json = Bytes::copy_from_slice(raw_nodes.as_bytes());
+        let nodes_html_json: Arc<str> = Arc::from(escape_json_for_html_script(raw_nodes));
+        let api_summary_json =
+            Bytes::from(serde_json::to_vec(&snap.summary).unwrap_or_else(|_| b"{}".to_vec()));
+        if let Ok(mut guard) = self.0.map_cache.value.write() {
+            *guard = Some(CachedMapPayloads {
+                snapshot: Arc::clone(snap),
+                nodes_html_json: Arc::clone(&nodes_html_json),
+                api_nodes_json: api_nodes_json.clone(),
+                api_summary_json: api_summary_json.clone(),
+            });
+        }
+        (nodes_html_json, api_nodes_json, api_summary_json)
+    }
+
+    /// Returns cached HTML-escaped nodes JSON for `/map`, keyed by `Arc::ptr_eq(snap)`.
+    pub fn map_nodes_html_json(&self, snap: &Arc<NetworkSnapshot>) -> Arc<str> {
+        self.map_payloads(snap).0
+    }
+
+    /// Returns cached `/api/v1/map/nodes` JSON bytes, keyed by `Arc::ptr_eq(snap)`.
+    pub fn map_nodes_api_json(&self, snap: &Arc<NetworkSnapshot>) -> Bytes {
+        self.map_payloads(snap).1
+    }
+
+    /// Returns cached `/api/v1/map/summary` JSON bytes, keyed by `Arc::ptr_eq(snap)`.
+    pub fn map_summary_api_json(&self, snap: &Arc<NetworkSnapshot>) -> Bytes {
+        self.map_payloads(snap).2
+    }
+
+    /// Fast-path lookup for cached `/api/v1/mempool` JSON bytes for `mempool_gen`.
+    pub fn try_mempool_api_json_cached(&self, mempool_gen: u64) -> Option<Bytes> {
+        let guard = self.0.mempool_api.value.read().ok()?;
+        let (cached_gen, bytes) = (*guard).as_ref()?;
+        (*cached_gen == mempool_gen).then(|| bytes.clone())
+    }
+
+    /// Returns cached `/api/v1/mempool` JSON bytes for `mempool.generation()`.
+    pub fn mempool_api_json(&self, mempool: &Mempool) -> Bytes {
+        let gen_before = mempool.generation();
+        if let Some(hit) = self.try_mempool_api_json_cached(gen_before) {
+            return hit;
+        }
+        let _build = self
+            .0
+            .mempool_api
+            .build_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let gen_before = mempool.generation();
+        if let Some(hit) = self.try_mempool_api_json_cached(gen_before) {
+            return hit;
+        }
+        let snap = mempool.snapshot();
+        let bytes = Bytes::from(serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec()));
+        if mempool.generation() == gen_before
+            && let Ok(mut guard) = self.0.mempool_api.value.write()
+        {
+            *guard = Some((gen_before, bytes.clone()));
+        }
+        bytes
+    }
+
+    /// Returns cached `/api/v1/agendas` JSON bytes for `store.write_generation()`.
+    pub fn agendas_api_json(&self, store: &ChainStore) -> Bytes {
+        let gen_before = store.write_generation();
+        if let Ok(guard) = self.0.agendas_api.value.read()
+            && let Some((cached_gen, ref bytes)) = *guard
+            && cached_gen == gen_before
+        {
+            return bytes.clone();
+        }
+        let _build = self
+            .0
+            .agendas_api
+            .build_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let gen_before = store.write_generation();
+        if let Ok(guard) = self.0.agendas_api.value.read()
+            && let Some((cached_gen, ref bytes)) = *guard
+            && cached_gen == gen_before
+        {
+            return bytes.clone();
+        }
+        let list = store.agenda_summaries().unwrap_or_default();
+        let bytes = Bytes::from(serde_json::to_vec(&list).unwrap_or_else(|_| b"[]".to_vec()));
+        if store.write_generation() == gen_before
+            && let Ok(mut guard) = self.0.agendas_api.value.write()
+        {
+            *guard = Some((gen_before, bytes.clone()));
+        }
+        bytes
+    }
+
+    /// Returns cached `/api/v1/charts` JSON bytes for `store.write_generation()`.
+    pub fn charts_api_json(&self, store: &ChainStore) -> Bytes {
+        let gen_before = store.write_generation();
+        if let Ok(guard) = self.0.charts_api.value.read()
+            && let Some((cached_gen, ref bytes)) = *guard
+            && cached_gen == gen_before
+        {
+            return bytes.clone();
+        }
+        let _build = self
+            .0
+            .charts_api
+            .build_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let gen_before = store.write_generation();
+        if let Ok(guard) = self.0.charts_api.value.read()
+            && let Some((cached_gen, ref bytes)) = *guard
+            && cached_gen == gen_before
+        {
+            return bytes.clone();
+        }
+        let daily = store.list_daily_stats_arc().unwrap_or_default();
+        let bytes = Bytes::from(serde_json::to_vec(&*daily).unwrap_or_else(|_| b"[]".to_vec()));
+        if store.write_generation() == gen_before
+            && let Ok(mut guard) = self.0.charts_api.value.write()
+        {
+            *guard = Some((gen_before, bytes.clone()));
+        }
+        bytes
+    }
+
+    /// Returns cached `(example_height, example_txid, example_address)` for `/api`, keyed by
+    /// the current indexed tip `(height, hash)`.
+    pub fn api_docs_examples(
+        &self,
+        store: &ChainStore,
+        network: DcrNetwork,
+    ) -> (String, String, String) {
+        let summary = store.chain_summary().unwrap_or_default();
+        if let Ok(guard) = self.0.api_docs_examples.value.read()
+            && let Some(ref entry) = *guard
+            && entry.indexed_height == summary.indexed_height
+            && entry.indexed_hash == summary.indexed_hash
+            && entry.network == network
+        {
+            return (
+                entry.example_height.clone(),
+                entry.example_txid.clone(),
+                entry.example_address.clone(),
+            );
+        }
+        let _build = self
+            .0
+            .api_docs_examples
+            .build_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let summary = store.chain_summary().unwrap_or_default();
+        if let Ok(guard) = self.0.api_docs_examples.value.read()
+            && let Some(ref entry) = *guard
+            && entry.indexed_height == summary.indexed_height
+            && entry.indexed_hash == summary.indexed_hash
+            && entry.network == network
+        {
+            return (
+                entry.example_height.clone(),
+                entry.example_txid.clone(),
+                entry.example_address.clone(),
+            );
+        }
+
+        let example_height = summary
+            .indexed_height
+            .map_or_else(|| "best".to_string(), |h| h.to_string());
+        let mut example_txid = String::new();
+        let mut example_address = String::new();
+        if let Some(h) = summary.indexed_height
+            && let Ok(Some(block)) = store.read_block_arc(h)
+            && let Some(tx) = block.transactions.first()
+        {
+            example_txid = tx.tx_hash().to_string();
+            for out in &tx.tx_out {
+                let (_, addr_key) = AddrKey::from_script(out.version, &out.pk_script, network);
+                if let Some(addr_str) = addr_key.and_then(|k| k.to_address_string(network)) {
+                    example_address = addr_str;
+                    break;
+                }
+            }
+        }
+        let after = store.chain_summary().unwrap_or_default();
+        if after.indexed_height == summary.indexed_height
+            && after.indexed_hash == summary.indexed_hash
+            && let Ok(mut guard) = self.0.api_docs_examples.value.write()
+        {
+            *guard = Some(CachedApiDocsExamples {
+                indexed_height: summary.indexed_height,
+                indexed_hash: summary.indexed_hash,
+                network,
+                example_height: example_height.clone(),
+                example_txid: example_txid.clone(),
+                example_address: example_address.clone(),
+            });
+        }
+        (example_height, example_txid, example_address)
     }
 }
 

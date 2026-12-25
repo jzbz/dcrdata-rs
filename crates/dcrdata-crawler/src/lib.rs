@@ -787,7 +787,10 @@ async fn probe_node(
                                     clearnet_discovered += 1;
                                 }
                             }
-                            NetAddressType::TOR_V3 if onion_discovered < MAX_ONION_PER_PEER => {
+                            NetAddressType::TOR_V3
+                                if a.port == default_port
+                                    && onion_discovered < MAX_ONION_PER_PEER =>
+                            {
                                 if let Some(host) = encode_tor_v3_hostname(&a.encoded_addr) {
                                     discovered.push(DiscoveredAddr {
                                         host,
@@ -996,7 +999,7 @@ mod tests {
                             services: ServiceFlag::NODE_NETWORK,
                             addr_type: NetAddressType::TOR_V3,
                             encoded_addr: vec![i; 32],
-                            port: 9108,
+                            port: DcrNetwork::Simnet.default_p2p_port(),
                         })
                         .collect();
                     write_wire(

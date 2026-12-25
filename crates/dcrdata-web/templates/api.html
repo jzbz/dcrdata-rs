@@ -121,19 +121,19 @@
           <td class="nowrap"><span class="badge badge-blue">POST</span></td>
           <td class="mono nowrap">/api/v1/tools/decode</td>
           <td class="api-param mono">{"hex":"…"}</td>
-          <td class="api-desc">Decodes a raw hex Decred transaction into structured JSON.</td>
+          <td class="api-desc">Decodes a raw hex Decred transaction into structured JSON (max 4 MiB; outputs list capped at 2,000).</td>
         </tr>
         <tr>
           <td class="nowrap"><span class="badge badge-blue">POST</span></td>
           <td class="mono nowrap">/api/v1/tools/broadcast</td>
           <td class="api-param mono">{"hex":"…"}</td>
-          <td class="api-desc">Validates and announces a signed full Decred transaction over P2P.</td>
+          <td class="api-desc">Validates and announces a signed full Decred transaction over P2P (max 4 MiB).</td>
         </tr>
         <tr>
           <td class="nowrap"><span class="badge badge-blue">POST</span></td>
           <td class="mono nowrap">/api/v1/tools/verify-message</td>
           <td class="api-param mono">{"address","signature","message"}</td>
-          <td class="api-desc">Verifies a compact secp256k1 Decred signed message.</td>
+          <td class="api-desc">Verifies a compact secp256k1 Decred signed message (max 64 KiB body).</td>
         </tr>
         <tr>
           <td class="nowrap"><span class="badge badge-teal">GET</span></td>
