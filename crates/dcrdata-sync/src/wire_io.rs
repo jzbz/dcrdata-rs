@@ -94,6 +94,8 @@ impl PeerConfig {
 
 /// Read buffer size for coalescing TCP/stream frame reads (`64 KiB`).
 const STREAM_READ_BUF_BYTES: usize = 64 * 1024;
+/// Initial payload allocation chunk (`64 KiB`) before growing incrementally as wire bytes arrive.
+const INITIAL_PAYLOAD_CHUNK_BYTES: usize = 64 * 1024;
 /// Maximum retained `rx_buf` capacity across frames (`512 KiB`, covering 2,000-header batches and typical blocks).
 const MAX_RETAINED_RX_BUF_BYTES: usize = 512 * 1024;
 
@@ -284,11 +286,8 @@ impl PeerConnection {
         capture_block_bytes: bool,
     ) -> Result<(Message, Option<Vec<u8>>)> {
         loop {
-            while self.rx_pos < self.rx_target {
-                let n = self
-                    .stream
-                    .read(&mut self.rx_buf[self.rx_pos..self.rx_target])
-                    .await?;
+            while self.rx_pos < self.rx_buf.len() {
+                let n = self.stream.read(&mut self.rx_buf[self.rx_pos..]).await?;
                 if n == 0 {
                     return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
                 }
@@ -297,7 +296,7 @@ impl PeerConnection {
 
             if !self.rx_header_parsed {
                 // Validate network magic, ASCII command, and per-command max payload length
-                // BEFORE allocating the payload buffer.
+                // BEFORE allocating any payload buffer.
                 let hdr = match read_message_header(
                     &self.rx_buf[..MESSAGE_HEADER_SIZE],
                     self.negotiated_pver,
@@ -311,11 +310,20 @@ impl PeerConnection {
                 };
                 let payload_len = hdr.payload_len as usize;
                 self.rx_header_parsed = true;
-                self.rx_target = MESSAGE_HEADER_SIZE + payload_len;
-                if payload_len > 0 {
-                    self.rx_buf.resize(self.rx_target, 0);
-                    continue;
+                self.rx_target = MESSAGE_HEADER_SIZE.saturating_add(payload_len);
+            }
+
+            if self.rx_pos < self.rx_target {
+                // Grow `rx_buf` incrementally as payload bytes actually arrive instead of
+                // upfront-allocating multi-megabyte frames from a 24-byte header alone.
+                let payload_read = self.rx_pos.saturating_sub(MESSAGE_HEADER_SIZE);
+                let step = payload_read.max(INITIAL_PAYLOAD_CHUNK_BYTES);
+                let next_end = self.rx_pos.saturating_add(step).min(self.rx_target);
+                if next_end == self.rx_target && self.rx_target > MAX_RETAINED_RX_BUF_BYTES {
+                    self.rx_buf.reserve_exact(next_end - self.rx_buf.len());
                 }
+                self.rx_buf.resize(next_end, 0);
+                continue;
             }
 
             let res = read_message(
@@ -409,4 +417,224 @@ pub fn net_addr_to_socket(na: &NetAddress) -> Option<SocketAddr> {
         return None;
     }
     Some(SocketAddr::new(ip, na.port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dcroxide_wire::{MAX_BLOCK_PAYLOAD, MsgBlock, MsgPing, MsgTx, TxOut, TxSerializeType};
+    use tokio::io::DuplexStream;
+
+    async fn read_peer_frame(stream: &mut DuplexStream, net: CurrencyNet) -> Message {
+        let mut hdr_buf = [0u8; MESSAGE_HEADER_SIZE];
+        stream.read_exact(&mut hdr_buf).await.unwrap();
+        let hdr = read_message_header(&hdr_buf, PROTOCOL_VERSION, net).unwrap();
+        let mut frame = vec![0u8; MESSAGE_HEADER_SIZE + hdr.payload_len as usize];
+        frame[..MESSAGE_HEADER_SIZE].copy_from_slice(&hdr_buf);
+        stream
+            .read_exact(&mut frame[MESSAGE_HEADER_SIZE..])
+            .await
+            .unwrap();
+        let (msg, _) = read_message(&frame, PROTOCOL_VERSION, net).unwrap();
+        msg
+    }
+
+    async fn connected_pair() -> (PeerConnection, DuplexStream) {
+        let net = DcrNetwork::Mainnet.currency_net();
+        let (client_stream, mut server_stream) = tokio::io::duplex(256 * 1024);
+
+        let server = tokio::spawn(async move {
+            let msg = read_peer_frame(&mut server_stream, net).await;
+            assert!(matches!(msg, Message::Version(_)));
+
+            let ver = write_message(
+                &Message::Version(MsgVersion {
+                    protocol_version: PROTOCOL_VERSION as i32,
+                    services: ServiceFlag(0),
+                    timestamp: 0,
+                    addr_you: NetAddress::default(),
+                    addr_me: NetAddress::default(),
+                    nonce: 1,
+                    user_agent: "/test:0.1.0/".into(),
+                    last_block: 0,
+                    disable_relay_tx: false,
+                }),
+                PROTOCOL_VERSION,
+                net,
+            )
+            .unwrap();
+            let verack = write_message(&Message::VerAck, PROTOCOL_VERSION, net).unwrap();
+            server_stream.write_all(&ver).await.unwrap();
+            server_stream.write_all(&verack).await.unwrap();
+            server_stream.flush().await.unwrap();
+
+            let ack = read_peer_frame(&mut server_stream, net).await;
+            assert!(matches!(ack, Message::VerAck));
+            server_stream
+        });
+
+        let mut cfg = PeerConfig::new(DcrNetwork::Mainnet);
+        cfg.send_headers = false;
+        let conn = PeerConnection::connect_stream(client_stream, None, &cfg)
+            .await
+            .unwrap();
+        let server_stream = server.await.unwrap();
+        (conn, server_stream)
+    }
+
+    fn raw_frame_header(
+        net: CurrencyNet,
+        command: &str,
+        payload_len: u32,
+    ) -> [u8; MESSAGE_HEADER_SIZE] {
+        let mut hdr = [0u8; MESSAGE_HEADER_SIZE];
+        hdr[0..4].copy_from_slice(&net.0.to_le_bytes());
+        let cmd = command.as_bytes();
+        hdr[4..4 + cmd.len()].copy_from_slice(cmd);
+        hdr[16..20].copy_from_slice(&payload_len.to_le_bytes());
+        hdr
+    }
+
+    #[tokio::test]
+    async fn truncated_large_frame_bounds_rx_buf_allocation() {
+        let (mut conn, mut server) = connected_pair().await;
+        let net = DcrNetwork::Mainnet.currency_net();
+
+        // Advertise a full 1.25 MiB block payload, send only 16 bytes, then close.
+        let hdr = raw_frame_header(net, "block", MAX_BLOCK_PAYLOAD);
+        server.write_all(&hdr).await.unwrap();
+        server.write_all(&[0xABu8; 16]).await.unwrap();
+        drop(server);
+
+        let err = conn.recv_raw().await.unwrap_err();
+        assert!(
+            matches!(&err, SyncError::Io(io_err) if io_err.kind() == std::io::ErrorKind::UnexpectedEof),
+            "expected UnexpectedEof, got {err:?}"
+        );
+        assert_eq!(
+            conn.rx_buf.len(),
+            MESSAGE_HEADER_SIZE + INITIAL_PAYLOAD_CHUNK_BYTES
+        );
+        assert!(
+            conn.rx_buf.capacity() <= MESSAGE_HEADER_SIZE + INITIAL_PAYLOAD_CHUNK_BYTES * 2,
+            "rx_buf capacity grew unexpectedly large: {}",
+            conn.rx_buf.capacity()
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_large_frame_timeout_bounds_rx_buf_allocation() {
+        let (mut conn, mut server) = connected_pair().await;
+        let net = DcrNetwork::Mainnet.currency_net();
+
+        let hdr = raw_frame_header(net, "block", MAX_BLOCK_PAYLOAD);
+        server.write_all(&hdr).await.unwrap();
+        server.flush().await.unwrap();
+
+        conn.set_timeout(Duration::from_millis(30));
+        let err = conn.recv().await.unwrap_err();
+        assert!(matches!(err, SyncError::Protocol(_)));
+        assert_eq!(
+            conn.rx_buf.len(),
+            MESSAGE_HEADER_SIZE + INITIAL_PAYLOAD_CHUNK_BYTES
+        );
+        assert!(
+            conn.rx_buf.capacity() <= MESSAGE_HEADER_SIZE + INITIAL_PAYLOAD_CHUNK_BYTES * 2,
+            "rx_buf capacity grew unexpectedly large: {}",
+            conn.rx_buf.capacity()
+        );
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn large_block_grows_incrementally_across_cancel_and_sheds_capacity() {
+        let (mut conn, mut server) = connected_pair().await;
+        let net = DcrNetwork::Mainnet.currency_net();
+
+        // Build a valid >512 KiB MsgBlock (~700 KiB) spanning multiple incremental chunks.
+        let tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: Vec::new(),
+            tx_out: (0..90)
+                .map(|i| TxOut {
+                    value: 1_000,
+                    version: 0,
+                    pk_script: vec![(i & 0xFF) as u8; 8_000],
+                })
+                .collect(),
+            lock_time: 0,
+            expiry: 0,
+        };
+        let block = MsgBlock {
+            header: DcrNetwork::Mainnet.params().genesis_block.header,
+            transactions: vec![tx],
+            stransactions: Vec::new(),
+        };
+        let frame = write_message(&Message::Block(block.clone()), PROTOCOL_VERSION, net).unwrap();
+        let payload_len = frame.len() - MESSAGE_HEADER_SIZE;
+        assert!(
+            payload_len > MAX_RETAINED_RX_BUF_BYTES,
+            "test block payload {payload_len} should exceed MAX_RETAINED_RX_BUF_BYTES"
+        );
+
+        let first_split = MESSAGE_HEADER_SIZE + INITIAL_PAYLOAD_CHUNK_BYTES + 12_345;
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel::<()>();
+        let frame_for_server = frame.clone();
+        let server_task = tokio::spawn(async move {
+            server
+                .write_all(&frame_for_server[..first_split])
+                .await
+                .unwrap();
+            server.flush().await.unwrap();
+            resume_rx.await.unwrap();
+
+            for chunk in frame_for_server[first_split..].chunks(17 * 1024) {
+                server.write_all(chunk).await.unwrap();
+            }
+            let ping = write_message(
+                &Message::Ping(MsgPing { nonce: 0xDEAD_BEEF }),
+                PROTOCOL_VERSION,
+                net,
+            )
+            .unwrap();
+            let verack = write_message(&Message::VerAck, PROTOCOL_VERSION, net).unwrap();
+            server.write_all(&ping).await.unwrap();
+            server.write_all(&verack).await.unwrap();
+            server.flush().await.unwrap();
+            server
+        });
+
+        // Cancel mid-frame after the first split (>64 KiB, <128 KiB).
+        let timed_out =
+            tokio::time::timeout(Duration::from_millis(50), conn.recv_raw_with_block_bytes()).await;
+        assert!(
+            timed_out.is_err(),
+            "expected mid-frame timeout cancellation"
+        );
+        assert!(conn.rx_header_parsed);
+        assert_eq!(conn.rx_pos, first_split);
+        assert_eq!(
+            conn.rx_buf.len(),
+            MESSAGE_HEADER_SIZE + INITIAL_PAYLOAD_CHUNK_BYTES * 2
+        );
+        assert!(conn.rx_buf.len() < frame.len());
+
+        // Resume and verify cancel-safe decoding + exact raw block capture + capacity shedding.
+        resume_tx.send(()).unwrap();
+        let (msg, raw_block) = conn.recv_raw_with_block_bytes().await.unwrap();
+        assert_eq!(msg, Message::Block(block));
+        assert_eq!(raw_block.as_deref(), Some(&frame[MESSAGE_HEADER_SIZE..]));
+        assert_eq!(conn.rx_buf.len(), MESSAGE_HEADER_SIZE);
+        assert!(conn.rx_buf.capacity() <= MAX_RETAINED_RX_BUF_BYTES);
+
+        // Follow-up small and zero-payload frames decode cleanly on the same connection.
+        assert_eq!(
+            conn.recv_raw().await.unwrap(),
+            Message::Ping(MsgPing { nonce: 0xDEAD_BEEF })
+        );
+        assert_eq!(conn.recv_raw().await.unwrap(), Message::VerAck);
+
+        let _server = server_task.await.unwrap();
+    }
 }
