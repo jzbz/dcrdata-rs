@@ -22,14 +22,7 @@
   <link rel="preload" href="/public/fonts/space-grotesk-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/public/fonts/jetbrains-mono-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="{{ chrome.css_url }}">
-  <script>
-    (function(){
-      try {
-        var t = localStorage.getItem('theme');
-        if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
-      } catch (e) {}
-    })();
-  </script>
+  <script src="{{ chrome.theme_js_url }}"></script>
 </head>
 <body>
 <div class="shell">

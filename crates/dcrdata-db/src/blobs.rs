@@ -777,16 +777,30 @@ mod tests {
         let dir = tempdir().unwrap();
         let store = BlockBlobStore::open(dir.path()).unwrap();
 
-        let first = b"committed block payload one";
-        let ptr1 = store.append_raw_bytes(first).unwrap();
+        let blk1 = crate::DcrNetwork::Simnet.params().genesis_block.clone();
+        let mut blk2 = blk1.clone();
+        blk2.header.height = 1;
+        blk2.header.timestamp = blk1.header.timestamp + 60;
+
+        let ptr1 = store.append_block(&blk1).unwrap();
         let (file_id1, offset1) = store.cursor().unwrap();
         assert_eq!(file_id1, 0);
         assert_eq!(offset1, record_end_offset(ptr1));
 
-        let second = b"uncommitted block payload two that will be rolled back";
-        let ptr2 = store.append_raw_bytes(second).unwrap();
+        let ptr2 = store.append_block(&blk2).unwrap();
         let (_, offset2) = store.cursor().unwrap();
         assert!(offset2 > offset1);
+
+        // Populate the decoded-block LRU cache for both ptr1 and ptr2 before truncating.
+        assert_eq!(store.read_block_arc(ptr1).unwrap().header.height, 0);
+        assert_eq!(store.read_block_arc(ptr2).unwrap().header.height, 1);
+        let misses_after_warm = store.decode_misses();
+        assert_eq!(store.read_block_arc(ptr2).unwrap().header.height, 1);
+        assert_eq!(
+            store.decode_misses(),
+            misses_after_warm,
+            "second read of ptr2 must hit the decoded block cache"
+        );
 
         // Seed an extra higher segment file as if a failed batch rolled over to blk00001.dat.
         let orphan_seg = segment_path(dir.path(), 1);
@@ -803,7 +817,16 @@ mod tests {
             offset1
         );
         assert_eq!(store.cursor().unwrap(), (file_id1, offset1));
-        assert_eq!(store.read_raw_bytes(ptr1).unwrap(), first);
+        assert_eq!(store.read_block_arc(ptr1).unwrap().header.height, 0);
+        assert_eq!(
+            store.decode_misses(),
+            misses_after_warm,
+            "committed ptr1 should remain cached after truncating tail"
+        );
+        assert!(
+            store.read_block_arc(ptr2).is_err(),
+            "truncated ptr2 must be evicted from decoded block cache and fail to read"
+        );
         assert!(
             store.read_raw_bytes(ptr2).is_err(),
             "truncated payload must no longer be readable"

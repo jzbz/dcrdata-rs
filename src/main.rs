@@ -111,7 +111,7 @@ enum Command {
         #[arg(long, alias = "geo-asn-mmdb", env = "DCRDATA_GEO_ASN_MMDB")]
         geoip_asn: Option<PathBuf>,
 
-        /// Trust `X-Real-IP` / `X-Forwarded-For` headers when behind a reverse proxy (e.g. Caddy).
+        /// Trust proxy-overwritten `X-Real-IP` header when behind a reverse proxy (e.g. Caddy).
         #[arg(long, env = "DCRDATA_TRUST_PROXY")]
         trust_proxy: bool,
 
@@ -258,6 +258,71 @@ async fn main() {
         ensure_open_files_limit();
     }
 
+    if matches!(cli.command, Command::Status) {
+        match ChainStore::read_status_read_only(&cli.data_dir) {
+            Ok((s, mix_backfilled, mix)) => {
+                let crawled_count = if cli.data_dir.join("crawler.redb").is_file() {
+                    CrawlerStore::node_count_read_only(&cli.data_dir).unwrap_or(0)
+                } else {
+                    0
+                };
+                println!("network:        {}", cli.network);
+                println!(
+                    "headers:        {} ({})",
+                    s.header_height
+                        .map_or_else(|| "none".into(), |h| h.to_string()),
+                    Hash(s.header_hash)
+                );
+                println!(
+                    "indexed:        {} ({})",
+                    s.indexed_height
+                        .map_or_else(|| "none".into(), |h| h.to_string()),
+                    Hash(s.indexed_hash)
+                );
+                println!("total_txs:      {}", s.total_txs);
+                println!("total_issued:   {} DCR", fmt_dcr(s.total_issued_atoms));
+                println!(
+                    "staking:        sbits={} DCR pool={} tickets={} votes={} revocations={}",
+                    fmt_dcr(s.current_sbits),
+                    s.current_pool_size,
+                    s.total_tickets,
+                    s.total_votes,
+                    s.total_revocations
+                );
+                println!(
+                    "treasury:       balance={} DCR (tbase={} tadd={} tspend={})",
+                    fmt_dcr(s.treasury_balance_atoms),
+                    s.treasury_tbase_count,
+                    s.treasury_tadd_count,
+                    s.treasury_tspend_count
+                );
+                if s.indexed_height.is_some() && mix_backfilled != s.indexed_height {
+                    println!(
+                        "mixing:         backfill pending (run `dcrdata serve` or `dcrdata sync` to build)"
+                    );
+                } else {
+                    println!(
+                        "mixing:         anon_set={} DCR ({:.1}%) mixed_tickets={} mixes={} splits={}",
+                        fmt_dcr(mix.anonymity_set_atoms),
+                        mix.mixed_percent(s.total_issued_atoms),
+                        mix.mixed_ticket_count,
+                        mix.total_mix_txs,
+                        mix.total_mixed_split_txs
+                    );
+                }
+                println!("crawled_nodes:  {crawled_count}");
+            }
+            Err(e) => {
+                error!(
+                    "failed reading ChainStore status at {}: {e}",
+                    cli.data_dir.display()
+                );
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     if let Command::Crawl {
         concurrency,
         max_probes,
@@ -372,6 +437,9 @@ async fn main() {
                 error!("failed backfilling StakeShuffle mixing index: {e}");
                 std::process::exit(1);
             }
+            if let Err(e) = store.sync_spv_headers() {
+                warn!("failed pre-syncing spv_headers.dat at startup: {e}");
+            }
 
             let crawler_store = match CrawlerStore::open(&cli.data_dir) {
                 Ok(s) => Arc::new(s),
@@ -415,39 +483,50 @@ async fn main() {
                 .with_events(events_tx.clone())
                 .with_tip_notify(tip_notify_rx);
 
-            spawn_shutdown_handler(shutdown_tx);
+            spawn_shutdown_handler(shutdown_tx.clone());
 
-            let mut bg_tasks = Vec::new();
+            let mut bg_tasks: tokio::task::JoinSet<&'static str> = tokio::task::JoinSet::new();
             if no_sync {
                 drop(sync_engine);
             } else {
                 let rx = shutdown_rx.clone();
-                bg_tasks.push(tokio::spawn(async move {
+                bg_tasks.spawn(async move {
                     sync_engine.run_forever(rx).await;
-                }));
+                    "sync_engine"
+                });
 
                 let live_cfg = LivePeerPoolConfig {
                     explicit_peers: connect_peers,
                     ..LivePeerPoolConfig::default()
                 };
-                bg_tasks.push(tokio::spawn(run_live_peer_pool(
-                    live_cfg,
-                    Arc::clone(&store),
-                    Arc::clone(&mempool),
-                    Arc::clone(&broadcaster),
-                    events_tx.clone(),
-                    tip_notify_tx,
-                    shutdown_rx.clone(),
-                )));
+                let store_live = Arc::clone(&store);
+                let mempool_live = Arc::clone(&mempool);
+                let broadcaster_live = Arc::clone(&broadcaster);
+                let events_live = events_tx.clone();
+                let rx_live = shutdown_rx.clone();
+                bg_tasks.spawn(async move {
+                    run_live_peer_pool(
+                        live_cfg,
+                        store_live,
+                        mempool_live,
+                        broadcaster_live,
+                        events_live,
+                        tip_notify_tx,
+                        rx_live,
+                    )
+                    .await;
+                    "live_peer_pool"
+                });
             }
 
             if no_crawl {
                 drop(crawler);
             } else {
                 let rx = shutdown_rx.clone();
-                bg_tasks.push(tokio::spawn(async move {
+                bg_tasks.spawn(async move {
                     crawler.run_forever(rx).await;
-                }));
+                    "crawler"
+                });
             }
 
             let state = AppState {
@@ -492,34 +571,51 @@ async fn main() {
 
             let mut stop_rx = shutdown_rx.clone();
             let mut force_rx = shutdown_rx.clone();
-            let server = axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(async move {
-                while !*stop_rx.borrow_and_update() {
-                    if stop_rx.changed().await.is_err() {
-                        break;
-                    }
-                }
-            });
-
-            tokio::select! {
-                res = server => {
-                    if let Err(e) = res {
-                        error!("HTTP server exited with error: {e}");
-                        std::process::exit(1);
-                    }
-                }
-                () = async move {
-                    while !*force_rx.borrow_and_update() {
-                        if force_rx.changed().await.is_err() {
+            let mut server = std::pin::pin!(std::future::IntoFuture::into_future(
+                axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(async move {
+                    while !*stop_rx.borrow_and_update() {
+                        if stop_rx.changed().await.is_err() {
                             break;
                         }
                     }
-                    tokio::time::sleep(Duration::from_secs(3)).await;
-                } => {
-                    warn!("HTTP graceful shutdown timed out after 3s; forcing exit");
+                })
+            ));
+            let mut force_timer = std::pin::pin!(async move {
+                while !*force_rx.borrow_and_update() {
+                    if force_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            });
+
+            let mut bg_task_failed = false;
+            loop {
+                let shutdown_requested = *shutdown_rx.borrow();
+                tokio::select! {
+                    res = &mut server => {
+                        if let Err(e) = res {
+                            error!("HTTP server exited with error: {e}");
+                            bg_task_failed = true;
+                        }
+                        break;
+                    }
+                    () = &mut force_timer => {
+                        warn!("HTTP graceful shutdown timed out after 3s; forcing exit");
+                        break;
+                    }
+                    Some(joined) = bg_tasks.join_next(), if !bg_tasks.is_empty() && !shutdown_requested => {
+                        bg_task_failed = true;
+                        match joined {
+                            Ok(name) => error!("background task `{name}` exited unexpectedly; initiating shutdown"),
+                            Err(e) => error!("background task panicked ({e}); initiating shutdown"),
+                        }
+                        let _ = shutdown_tx.send(true);
+                    }
                 }
             }
 
@@ -530,9 +626,18 @@ async fn main() {
                 );
                 let deadline = tokio::time::Instant::now() + BG_SHUTDOWN_TIMEOUT;
                 let mut timed_out = false;
-                for handle in bg_tasks {
-                    if tokio::time::timeout_at(deadline, handle).await.is_err() {
-                        timed_out = true;
+                while !bg_tasks.is_empty() {
+                    match tokio::time::timeout_at(deadline, bg_tasks.join_next()).await {
+                        Ok(Some(Err(e))) => {
+                            error!("background task panicked during shutdown: {e}");
+                            bg_task_failed = true;
+                        }
+                        Ok(Some(Ok(_))) => {}
+                        Ok(None) => break,
+                        Err(_) => {
+                            timed_out = true;
+                            break;
+                        }
                     }
                 }
                 if timed_out {
@@ -554,69 +659,13 @@ async fn main() {
                     "exiting with background database references still active; next startup may run allocator repair"
                 );
             }
-        }
-        Command::Status => match store.chain_summary() {
-            Ok(s) => {
-                let crawled_count = if cli.data_dir.join("crawler.redb").is_file() {
-                    CrawlerStore::open(&cli.data_dir)
-                        .ok()
-                        .and_then(|c| c.node_count().ok())
-                        .unwrap_or(0)
-                } else {
-                    0
-                };
-                println!("network:        {}", cli.network);
-                println!(
-                    "headers:        {} ({})",
-                    s.header_height
-                        .map_or_else(|| "none".into(), |h| h.to_string()),
-                    Hash(s.header_hash)
-                );
-                println!(
-                    "indexed:        {} ({})",
-                    s.indexed_height
-                        .map_or_else(|| "none".into(), |h| h.to_string()),
-                    Hash(s.indexed_hash)
-                );
-                println!("total_txs:      {}", s.total_txs);
-                println!("total_issued:   {} DCR", fmt_dcr(s.total_issued_atoms));
-                println!(
-                    "staking:        sbits={} DCR pool={} tickets={} votes={} revocations={}",
-                    fmt_dcr(s.current_sbits),
-                    s.current_pool_size,
-                    s.total_tickets,
-                    s.total_votes,
-                    s.total_revocations
-                );
-                println!(
-                    "treasury:       balance={} DCR (tbase={} tadd={} tspend={})",
-                    fmt_dcr(s.treasury_balance_atoms),
-                    s.treasury_tbase_count,
-                    s.treasury_tadd_count,
-                    s.treasury_tspend_count
-                );
-                let mix_backfilled = store.mixing_backfilled_height().ok().flatten();
-                if s.indexed_height.is_some() && mix_backfilled != s.indexed_height {
-                    println!(
-                        "mixing:         backfill pending (run `dcrdata serve` or `dcrdata sync` to build)"
-                    );
-                } else if let Ok(mix) = store.mixing_summary() {
-                    println!(
-                        "mixing:         anon_set={} DCR ({:.1}%) mixed_tickets={} mixes={} splits={}",
-                        fmt_dcr(mix.anonymity_set_atoms),
-                        mix.mixed_percent(s.total_issued_atoms),
-                        mix.mixed_ticket_count,
-                        mix.total_mix_txs,
-                        mix.total_mixed_split_txs
-                    );
-                }
-                println!("crawled_nodes:  {crawled_count}");
-            }
-            Err(e) => {
-                error!("failed reading chain summary: {e}");
+            if bg_task_failed {
                 std::process::exit(1);
             }
-        },
+        }
+        Command::Status => {
+            unreachable!("Command::Status handled read-only before ChainStore::open")
+        }
         Command::Rollback { to_height } => {
             let before = match store.chain_summary() {
                 Ok(s) => s,
@@ -668,6 +717,9 @@ async fn main() {
             if let Err(e) = store.backfill_mixing() {
                 error!("failed backfilling StakeShuffle mixing index: {e}");
                 std::process::exit(1);
+            }
+            if let Err(e) = store.sync_spv_headers() {
+                warn!("failed pre-syncing spv_headers.dat at startup: {e}");
             }
 
             let mut cfg = SyncConfig::for_network(cli.network);

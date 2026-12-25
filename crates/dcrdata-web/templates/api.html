@@ -3,7 +3,7 @@
 <div class="page-head">
   <div>
     <h1>HTTP &amp; WebSocket API</h1>
-    <p class="page-sub">Public read-only JSON REST API (<code>/api/v1</code>), CSV exports, and live WebSocket feed (<code>/ws</code>)</p>
+    <p class="page-sub">Public JSON REST API (<code>/api/v1</code>), Web-SPV &amp; compatibility routes (<code>/api</code>, <code>/insight/api</code>), CSV exports, and live WebSockets (<code>/ws</code>, <code>/ws/p2p</code>)</p>
   </div>
   <a class="btn btn-primary" href="/api/v1">Machine Index (JSON)</a>
 </div>
@@ -136,16 +136,58 @@
           <td class="api-desc">Verifies a compact secp256k1 Decred signed message.</td>
         </tr>
         <tr>
+          <td class="nowrap"><span class="badge badge-teal">GET</span></td>
+          <td class="mono nowrap">/api/v1/spv/headers.bin</td>
+          <td class="api-param mono">?from=&lt;height&gt;&amp;count=&lt;1..50000&gt;</td>
+          <td class="api-desc">Contiguous raw 180-byte consensus block headers for Web-SPV verification.</td>
+        </tr>
+        <tr>
+          <td class="nowrap"><span class="badge badge-teal">GET</span></td>
+          <td class="mono nowrap">/api/v1/spv/block/{id}</td>
+          <td class="api-param mono">height or 64-char hash</td>
+          <td class="api-desc">Raw consensus wire block bytes (optional <code>.bin</code> suffix).</td>
+        </tr>
+        <tr>
+          <td class="nowrap"><span class="badge badge-blue">POST</span></td>
+          <td class="mono nowrap">/api/v1/dcrtime/{action}</td>
+          <td class="api-param mono">timestamp | verify</td>
+          <td class="api-desc">CORS forwarder for <code>dcrtime</code> v2 batch timestamping and verification.</td>
+        </tr>
+        <tr>
+          <td class="nowrap"><span class="badge badge-blue">GET/POST</span></td>
+          <td class="mono nowrap">/api/v1/politeia/{subpath}</td>
+          <td class="api-param mono">records/v1/* | ticketvote/v1/*</td>
+          <td class="api-desc">CORS forwarder for Politeia v1 records and ticketvote endpoints.</td>
+        </tr>
+        <tr>
           <td class="nowrap"><span class="badge badge-violet">WS</span></td>
           <td class="mono nowrap">/ws</td>
           <td class="api-param">—</td>
           <td class="api-desc">Live WebSocket feed emitting <code>hello</code>, <code>new_block</code>, and <code>mempool_tx</code> JSON frames.</td>
         </tr>
         <tr>
+          <td class="nowrap"><span class="badge badge-violet">WS</span></td>
+          <td class="mono nowrap">/ws/p2p</td>
+          <td class="api-param">Binary Decred wire frames</td>
+          <td class="api-desc">Allowlisted Decred P2P WebSocket relay for compact-filter SPV and StakeShuffle mixing.</td>
+        </tr>
+        <tr>
           <td class="nowrap"><span class="badge badge-cyan">CSV</span></td>
           <td class="mono nowrap">/download/address/{addr}.csv</td>
           <td class="api-param mono">Decred address</td>
           <td class="api-desc">Exports up to 10,000 reverse-chronological address transactions as CSV.</td>
+        </tr>
+        <tr>
+          <td class="nowrap"><span class="badge badge-teal">GET</span></td>
+          <td class="mono nowrap">/api/*</td>
+          <td class="api-param mono">block/*, tx/{txid}</td>
+          <td class="api-desc">Go <code>dcrdata</code> compatibility endpoints (best height/hash, block headers/verbose/tx, transaction details).</td>
+        </tr>
+        <tr>
+          <td class="nowrap"><span class="badge badge-teal">GET/POST</span></td>
+          <td class="mono nowrap">/insight/api/*</td>
+          <td class="api-param mono">addr/*, tx/*, rawtx/*, utils/estimatefee</td>
+          <td class="api-desc">BitPay Insight compatibility endpoints (address summaries/UTXOs, tx/rawtx, tx broadcast, fee estimate).</td>
         </tr>
       </tbody>
     </table>

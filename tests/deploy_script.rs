@@ -163,21 +163,54 @@ assert_eq "$(default_cache_mb_for_mem_kb 33554432)" "4096"
 assert_eq "$(default_cache_mb_for_mem_kb 67108864)" "8192"
 
 # Reconciling an auto-sized state file (SAVED_CACHE_MB_SET=0) re-computes from RAM
+# using deploy.sh's own `reconcile_saved_cache_mb` with distinct saved vs RAM defaults.
+CACHE_MB_SET=0
+CACHE_MB_EXPLICIT=0
+CACHE_MB="512"
+SAVED_CACHE_MB="512"
+SAVED_CACHE_MB_SET="0"
+reconcile_saved_cache_mb
+if [[ $CACHE_MB_EXPLICIT -eq 0 ]]; then
+  CACHE_MB="$(default_cache_mb_for_mem_kb 16777216)"
+fi
+assert_eq "$CACHE_MB" "2048"
+
+# Explicit saved value (SAVED_CACHE_MB_SET=1) is preserved instead of recomputing from RAM.
 CACHE_MB_SET=0
 CACHE_MB_EXPLICIT=0
 CACHE_MB="1024"
-SAVED_CACHE_MB="1024"
-SAVED_CACHE_MB_SET="0"
-if [[ $CACHE_MB_SET -eq 0 && -n "$SAVED_CACHE_MB" ]]; then
-  if [[ "$SAVED_CACHE_MB_SET" == "1" ]] || [[ -z "$SAVED_CACHE_MB_SET" && "$SAVED_CACHE_MB" != "1024" ]]; then
-    CACHE_MB="$SAVED_CACHE_MB"
-    CACHE_MB_EXPLICIT=1
-  fi
-fi
+SAVED_CACHE_MB="512"
+SAVED_CACHE_MB_SET="1"
+reconcile_saved_cache_mb
 if [[ $CACHE_MB_EXPLICIT -eq 0 ]]; then
-  CACHE_MB="$(default_cache_mb_for_mem_kb 8388608)"
+  CACHE_MB="$(default_cache_mb_for_mem_kb 16777216)"
 fi
-assert_eq "$CACHE_MB" "1024"
+assert_eq "$CACHE_MB" "512"
+
+# Legacy state file without SAVED_CACHE_MB_SET: default 1024 re-computes, custom 512 is preserved.
+CACHE_MB_SET=0; CACHE_MB_EXPLICIT=0; CACHE_MB="1024"; SAVED_CACHE_MB="1024"; SAVED_CACHE_MB_SET=""
+reconcile_saved_cache_mb
+[[ $CACHE_MB_EXPLICIT -eq 0 ]] && CACHE_MB="$(default_cache_mb_for_mem_kb 16777216)"
+assert_eq "$CACHE_MB" "2048"
+
+CACHE_MB_SET=0; CACHE_MB_EXPLICIT=0; CACHE_MB="1024"; SAVED_CACHE_MB="512"; SAVED_CACHE_MB_SET=""
+reconcile_saved_cache_mb
+[[ $CACHE_MB_EXPLICIT -eq 0 ]] && CACHE_MB="$(default_cache_mb_for_mem_kb 16777216)"
+assert_eq "$CACHE_MB" "512"
+
+# validate_option_syntax rejects non-https REPO_URL and leading-dash / unsafe BRANCH values.
+DOMAIN="example.com"; NETWORK="main"; LISTEN="127.0.0.1:8888"; DATA_DIR="/var/lib/dcrdata"; CACHE_MB="1024"; EXTRA_ARGS=""
+REPO_URL="https://github.com/jzbz/dcrdata-rs"; BRANCH="master"
+validate_option_syntax
+if ( REPO_URL="ext::sh -c true"; validate_option_syntax ) 2>/dev/null; then
+  echo "expected ext:: REPO_URL to fail validation" >&2; exit 1
+fi
+if ( REPO_URL="file:///tmp/repo"; validate_option_syntax ) 2>/dev/null; then
+  echo "expected file:// REPO_URL to fail validation" >&2; exit 1
+fi
+if ( BRANCH="--upload-pack=evil"; validate_option_syntax ) 2>/dev/null; then
+  echo "expected leading-dash BRANCH to fail validation" >&2; exit 1
+fi
 "#,
         script.display()
     );

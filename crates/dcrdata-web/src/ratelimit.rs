@@ -40,12 +40,28 @@ pub struct RateLimitConfig {
     pub broadcast_rps: f64,
     /// Burst capacity for broadcast requests.
     pub broadcast_burst: f64,
-    /// Whether to trust `X-Real-IP` / `X-Forwarded-For` from a reverse proxy (e.g. Caddy).
+    /// Sustained requests/second for upstream ecosystem CORS forwarders (`dcrtime`/`politeia`).
+    pub proxy_rps: f64,
+    /// Burst capacity for upstream ecosystem CORS forwarders.
+    pub proxy_burst: f64,
+    /// Maximum concurrent in-flight upstream proxy requests across all clients.
+    pub max_concurrent_proxies: usize,
+    /// Sustained requests/second for `/api/v1/spv/headers.bin` bulk raw header downloads.
+    pub spv_headers_rps: f64,
+    /// Burst capacity for `/api/v1/spv/headers.bin` (enough for a full mainnet header sync).
+    pub spv_headers_burst: f64,
+    /// Maximum concurrent `/api/v1/spv/headers.bin` reads across all clients.
+    pub max_concurrent_spv_headers: usize,
+    /// Whether to trust proxy-overwritten `X-Real-IP` from a reverse proxy (e.g. Caddy).
     pub trust_proxy: bool,
     /// Maximum concurrent active `/ws` WebSocket connections.
     pub max_ws_connections: usize,
     /// Maximum concurrent active `/ws` WebSocket connections per normalized client IP (`/64` for IPv6).
     pub max_ws_per_ip: usize,
+    /// Maximum concurrent active `/ws/p2p` relay connections globally.
+    pub max_p2p_ws_connections: usize,
+    /// Maximum concurrent active `/ws/p2p` relay connections per normalized client IP (`/64` for IPv6).
+    pub max_p2p_ws_per_ip: usize,
     /// Per-frame write timeout for `/ws` WebSocket sends.
     pub ws_send_timeout: Duration,
     /// Interval between server-initiated WebSocket `Ping` keepalive frames on `/ws`.
@@ -66,9 +82,17 @@ impl Default for RateLimitConfig {
             max_concurrent_downloads: 4,
             broadcast_rps: 0.5,
             broadcast_burst: 3.0,
+            proxy_rps: 5.0,
+            proxy_burst: 20.0,
+            max_concurrent_proxies: 16,
+            spv_headers_rps: 5.0,
+            spv_headers_burst: 30.0,
+            max_concurrent_spv_headers: 8,
             trust_proxy: false,
             max_ws_connections: 1_024,
             max_ws_per_ip: 16,
+            max_p2p_ws_connections: 128,
+            max_p2p_ws_per_ip: 4,
             ws_send_timeout: Duration::from_secs(10),
             ws_ping_interval: Duration::from_secs(30),
             p2p_ws_idle_timeout: crate::spv::DEFAULT_P2P_WS_IDLE_TIMEOUT,
@@ -155,25 +179,29 @@ impl RateLimiter {
             table.prune_stale(now);
         }
 
-        if table.buckets.contains_key(&key) {
-            let new_seq = table.next_seq();
-            let old_seq = {
-                let entry = table.buckets.get_mut(&key).expect("checked present");
-                let elapsed = now.duration_since(entry.last_refill).as_secs_f64();
-                entry.tokens = (entry.tokens + elapsed * rps).min(burst);
-                entry.last_refill = now;
-                let prev = entry.last_seq;
-                entry.last_seq = new_seq;
-                prev
-            };
-            table.by_lru.remove(&(old_seq, key));
-            table.by_lru.insert((new_seq, key));
-            let entry = table.buckets.get_mut(&key).expect("checked present");
-            if entry.tokens >= 1.0 {
+        let BucketTable {
+            buckets,
+            by_lru,
+            seq,
+            ..
+        } = &mut *table;
+        if let Some(entry) = buckets.get_mut(&key) {
+            let elapsed = now.duration_since(entry.last_refill).as_secs_f64();
+            entry.tokens = (entry.tokens + elapsed * rps).min(burst);
+            entry.last_refill = now;
+            let allowed = if entry.tokens >= 1.0 {
                 entry.tokens -= 1.0;
-                return true;
-            }
-            return false;
+                true
+            } else {
+                false
+            };
+            let old_seq = entry.last_seq;
+            *seq = seq.wrapping_add(1);
+            let new_seq = *seq;
+            entry.last_seq = new_seq;
+            by_lru.remove(&(old_seq, key));
+            by_lru.insert((new_seq, key));
+            return allowed;
         }
 
         if table.buckets.len() >= MAX_TRACKED_IPS {
@@ -213,22 +241,13 @@ pub(crate) fn client_ip_from_parts(
     peer_addr: Option<SocketAddr>,
     trust_proxy: bool,
 ) -> IpAddr {
-    if trust_proxy {
-        if let Some(ip) = headers
+    if trust_proxy
+        && let Some(ip) = headers
             .get("x-real-ip")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<IpAddr>().ok())
-        {
-            return ip;
-        }
-        if let Some(ip) = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .and_then(|s| s.trim().parse::<IpAddr>().ok())
-        {
-            return ip;
-        }
+    {
+        return ip;
     }
     peer_addr.map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |sa| sa.ip())
 }
@@ -247,6 +266,14 @@ pub async fn rate_limit_middleware(
         (2u8, limiter.cfg.broadcast_rps, limiter.cfg.broadcast_burst)
     } else if path.starts_with("/download/") {
         (3u8, limiter.cfg.download_rps, limiter.cfg.download_burst)
+    } else if path.starts_with("/api/v1/dcrtime/") || path.starts_with("/api/v1/politeia/") {
+        (4u8, limiter.cfg.proxy_rps, limiter.cfg.proxy_burst)
+    } else if path == "/api/v1/spv/headers.bin" {
+        (
+            5u8,
+            limiter.cfg.spv_headers_rps,
+            limiter.cfg.spv_headers_burst,
+        )
     } else if path.starts_with("/api/") || path.starts_with("/insight/api/") {
         (1u8, limiter.cfg.api_rps, limiter.cfg.api_burst)
     } else {
@@ -316,5 +343,32 @@ mod tests {
         let b = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0x1111, 0x2222, 0, 0, 0, 2));
         assert!(v6_limiter.allow(a, 0, 0.0, 1.0));
         assert!(!v6_limiter.allow(b, 0, 0.0, 1.0));
+    }
+
+    #[test]
+    fn client_ip_from_parts_trusts_only_x_real_ip_not_x_forwarded_for() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.9, 198.51.100.2"),
+        );
+        let peer: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+
+        // Without X-Real-IP, spoofed X-Forwarded-For must be ignored even when trust_proxy=true.
+        assert_eq!(
+            client_ip_from_parts(&headers, Some(peer), true),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+
+        // Proxy-overwritten X-Real-IP is honored only when trust_proxy=true.
+        headers.insert("x-real-ip", HeaderValue::from_static("198.51.100.77"));
+        assert_eq!(
+            client_ip_from_parts(&headers, Some(peer), false),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+        assert_eq!(
+            client_ip_from_parts(&headers, Some(peer), true),
+            "198.51.100.77".parse::<IpAddr>().unwrap()
+        );
     }
 }

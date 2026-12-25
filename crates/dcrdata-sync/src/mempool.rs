@@ -27,6 +27,11 @@ const MAX_ORPHAN_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MEMPOOL_TSPENDS: usize = 7;
 /// Maximum inputs accepted for a single unsolicited P2P mempool transaction.
 const MAX_P2P_MEMPOOL_TX_INPUTS: usize = 256;
+/// Maximum inputs accepted for an HTTP-broadcast transaction (prevents multi-thousand-input
+/// historical block-read DoS while still permitting standard UTXO consolidations).
+const MAX_BROADCAST_TX_INPUTS: usize = 512;
+/// Maximum distinct historical parent blocks loaded while validating an HTTP broadcast tx.
+const MAX_BROADCAST_PARENT_BLOCKS: usize = 256;
 
 fn verify_relay_tspend(
     tx: &MsgTx,
@@ -181,6 +186,12 @@ fn validate_broadcast_inputs(
     let kind = validate_relay_tx(tx, store.network())?;
     if kind == TxKind::TreasurySpend {
         return Err("treasury spend transactions cannot be broadcast via HTTP relay".into());
+    }
+    if tx.tx_in.len() > MAX_BROADCAST_TX_INPUTS {
+        return Err(format!(
+            "transaction has {} inputs (max {MAX_BROADCAST_TX_INPUTS} allowed for HTTP broadcast)",
+            tx.tx_in.len()
+        ));
     }
 
     let txid = tx.tx_hash();
@@ -350,6 +361,13 @@ fn validate_broadcast_inputs(
                     tree: loc.tree,
                     tx_index: loc.tx_index,
                 });
+        }
+
+        if by_height.len() > MAX_BROADCAST_PARENT_BLOCKS {
+            return Err(format!(
+                "transaction references {} distinct parent blocks (max {MAX_BROADCAST_PARENT_BLOCKS} allowed for HTTP broadcast)",
+                by_height.len()
+            ));
         }
 
         for (height, items) in by_height {
@@ -582,6 +600,7 @@ impl MempoolState {
     fn remove_orphan(&mut self, txid: &Hash) -> Option<OrphanEntry> {
         let removed = self.orphans.remove(txid)?;
         self.orphan_bytes = self.orphan_bytes.saturating_sub(removed.size);
+        self.orphan_order.retain(|h| h != txid);
         for parent in &removed.missing_parents {
             if let Some(list) = self.orphans_by_parent.get_mut(parent) {
                 list.retain(|h| h != txid);
@@ -816,6 +835,7 @@ impl Mempool {
     }
 
     /// Inserts or replaces an already-validated unconfirmed transaction in the mempool.
+    #[cfg(test)]
     pub fn insert_or_replace(&self, tx: MsgTx, store: &ChainStore) -> Option<Arc<MempoolEntry>> {
         self.insert_inner(tx, store, true)
     }
@@ -1214,12 +1234,22 @@ impl Mempool {
         removed
     }
 
-    /// Builds a sorted [`MempoolSnapshot`] (newest-first).
-    pub fn snapshot(&self) -> MempoolSnapshot {
+    /// Returns `(tx_count, total_bytes)` in O(1) without sorting or cloning transaction summaries.
+    pub fn counts(&self) -> (usize, usize) {
+        let Ok(guard) = self.inner.read() else {
+            return (0, 0);
+        };
+        (guard.entries.len(), guard.total_bytes)
+    }
+
+    /// Builds a [`MempoolSnapshot`] containing accurate aggregate totals across the entire
+    /// mempool and at most `limit` newest-first transaction summaries.
+    pub fn snapshot_top(&self, limit: usize) -> MempoolSnapshot {
         let Ok(guard) = self.inner.read() else {
             return MempoolSnapshot::default();
         };
 
+        let tx_count = guard.entries.len();
         let mut total_bytes = 0usize;
         let mut total_fees_atoms = 0u64;
         let mut vote_count = 0usize;
@@ -1228,11 +1258,8 @@ impl Mempool {
         let mut mix_tx_count = 0usize;
         let mut mix_volume_atoms = 0u64;
 
-        let mut entries: Vec<&Arc<MempoolEntry>> = guard.entries.values().collect();
-        entries.sort_by(|a, b| b.first_seen.cmp(&a.first_seen).then(a.txid.cmp(&b.txid)));
-
-        let mut txs = Vec::with_capacity(entries.len());
-        for e in entries {
+        let mut entries: Vec<&Arc<MempoolEntry>> = Vec::with_capacity(tx_count);
+        for e in guard.entries.values() {
             total_bytes = total_bytes.saturating_add(e.size);
             total_fees_atoms = total_fees_atoms.saturating_add(e.fee_atoms);
             match e.tx_kind {
@@ -1245,11 +1272,28 @@ impl Mempool {
                 mix_tx_count += 1;
                 mix_volume_atoms = mix_volume_atoms.saturating_add(m.mixed_volume_atoms());
             }
-            txs.push(e.summary());
+            if limit > 0 {
+                entries.push(e);
+            }
         }
 
+        let cmp = |a: &&Arc<MempoolEntry>, b: &&Arc<MempoolEntry>| {
+            b.first_seen.cmp(&a.first_seen).then(a.txid.cmp(&b.txid))
+        };
+        if limit == 0 {
+            entries.clear();
+        } else if entries.len() > limit {
+            entries.select_nth_unstable_by(limit, cmp);
+            entries.truncate(limit);
+            entries.sort_by(cmp);
+        } else {
+            entries.sort_by(cmp);
+        }
+
+        let txs = entries.into_iter().map(|e| e.summary()).collect();
+
         MempoolSnapshot {
-            tx_count: txs.len(),
+            tx_count,
             total_bytes,
             total_fees_atoms,
             vote_count,
@@ -1259,6 +1303,11 @@ impl Mempool {
             mix_volume_atoms,
             txs,
         }
+    }
+
+    /// Builds a sorted [`MempoolSnapshot`] (newest-first).
+    pub fn snapshot(&self) -> MempoolSnapshot {
+        self.snapshot_top(usize::MAX)
     }
 }
 
@@ -1469,5 +1518,113 @@ mod tests {
             mp.insert(tx1, &store).is_some() && mp.contains(&tx1_id),
             "disapproved regular transaction must still be re-admitted to mempool"
         );
+    }
+
+    #[test]
+    fn broadcast_input_cap_orphan_order_cleanup_and_mempool_counts_snapshot_top() {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), DcrNetwork::Simnet, 8 * 1024 * 1024).unwrap();
+        let genesis = &DcrNetwork::Simnet.params().genesis_block;
+        store.connect_blocks_batch(&[(0, genesis)]).unwrap();
+
+        // 1. Broadcast tx exceeding MAX_BROADCAST_TX_INPUTS is rejected immediately before DB work.
+        let many_inputs: Vec<TxIn> = (0..=MAX_BROADCAST_TX_INPUTS)
+            .map(|i| TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash([1u8; 32]),
+                    index: i as u32,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 1000,
+                block_height: 0,
+                block_index: 0,
+                signature_script: Vec::new(),
+            })
+            .collect();
+        let big_tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: many_inputs,
+            tx_out: vec![TxOut {
+                value: 1000,
+                version: 0,
+                pk_script: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let mp = Mempool::new();
+        let err = mp.accept_broadcast_tx(big_tx, &store).unwrap_err();
+        assert!(
+            err.contains("inputs"),
+            "expected broadcast input cap error, got: {err}"
+        );
+
+        // 2. remove_orphan cleans orphan_order so repeated orphan churn does not leak entries.
+        {
+            let mut state = mp.inner.write().unwrap();
+            let dummy = MsgTx {
+                ser_type: TxSerializeType::Full,
+                version: 1,
+                tx_in: Vec::new(),
+                tx_out: Vec::new(),
+                lock_time: 0,
+                expiry: 0,
+            };
+            for i in 0u32..500 {
+                let mut id = [0u8; 32];
+                id[..4].copy_from_slice(&i.to_le_bytes());
+                let h = Hash(id);
+                let parent = Hash([0xaa; 32]);
+                state.insert_orphan(h, dummy.clone(), 128, vec![parent]);
+                assert!(state.remove_orphan(&h).is_some());
+            }
+            assert!(state.orphans.is_empty());
+            assert!(
+                state.orphan_order.is_empty(),
+                "orphan_order must not retain removed orphan IDs"
+            );
+        }
+
+        // 3. counts() and snapshot_top() match full snapshot() accurately.
+        {
+            let mut state = mp.inner.write().unwrap();
+            for i in 0u64..15 {
+                let mut id = [0u8; 32];
+                id[..8].copy_from_slice(&i.to_le_bytes());
+                let entry = Arc::new(MempoolEntry {
+                    txid: Hash(id),
+                    tx: MsgTx {
+                        ser_type: TxSerializeType::Full,
+                        version: 1,
+                        tx_in: Vec::new(),
+                        tx_out: Vec::new(),
+                        lock_time: i as u32,
+                        expiry: 0,
+                    },
+                    tx_kind: TxKind::Regular,
+                    size: 100 + i as usize,
+                    total_in_atoms: 1_000,
+                    total_out_atoms: 900,
+                    fee_atoms: 100,
+                    first_seen: 1_700_000_000 + i,
+                    mix_info: None,
+                });
+                state.insert_entry(entry);
+            }
+        }
+        let full = mp.snapshot();
+        let (cnt, bytes) = mp.counts();
+        assert_eq!(cnt, full.tx_count);
+        assert_eq!(bytes, full.total_bytes);
+        let top5 = mp.snapshot_top(5);
+        assert_eq!(top5.tx_count, full.tx_count);
+        assert_eq!(top5.total_bytes, full.total_bytes);
+        assert_eq!(top5.total_fees_atoms, full.total_fees_atoms);
+        assert_eq!(top5.txs.len(), 5);
+        for (a, b) in top5.txs.iter().zip(full.txs.iter().take(5)) {
+            assert_eq!(a.txid, b.txid);
+        }
     }
 }

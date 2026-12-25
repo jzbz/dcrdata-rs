@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 
 use dcroxide_chainhash::Hash;
 use dcroxide_wire::{BlockHeader, MsgBlock, MsgTx};
-use redb::{Database, Durability, ReadableDatabase, ReadableTable, Table, TableDefinition};
+use redb::{
+    Database, Durability, ReadOnlyDatabase, ReadableDatabase, ReadableTable, Table, TableDefinition,
+};
 
 use crate::blobs::{BlockBlobStore, PreparedBlob};
 use crate::error::{DbError, Result};
@@ -377,11 +379,18 @@ struct TreeAddrDelta {
     tx_keys: Vec<(u8, u32)>,
 }
 
+type DailyStatsCacheKey = (Option<u32>, [u8; 32]);
+type DailyStatsCache = Mutex<Option<(DailyStatsCacheKey, Arc<Vec<(u32, DailyStats)>>)>>;
+type DailyMixCacheKey = (Option<u32>, [u8; 32], Option<u32>, u64, u64);
+type DailyMixCache = Mutex<Option<(DailyMixCacheKey, Arc<Vec<(u32, DailyMixStats)>>)>>;
+
 /// Embedded `redb` + LZ4-segment Decred blockchain store.
 pub struct ChainStore {
     db: Database,
     blobs: BlockBlobStore,
     spv_headers: Mutex<File>,
+    daily_stats_cache: DailyStatsCache,
+    daily_mix_cache: DailyMixCache,
     network: DcrNetwork,
 }
 
@@ -409,11 +418,44 @@ impl ChainStore {
             db,
             blobs,
             spv_headers: Mutex::new(spv_headers),
+            daily_stats_cache: Mutex::new(None),
+            daily_mix_cache: Mutex::new(None),
             network,
         };
         store.init_tables()?;
         store.reconcile_blob_tail()?;
         Ok(store)
+    }
+
+    /// Reads chain and StakeShuffle mixing status metadata from `chain.redb` strictly
+    /// read-only without creating directories, opening `spv_headers.dat`, starting write
+    /// transactions, or running `reconcile_blob_tail()`.
+    pub fn read_status_read_only(
+        data_dir: impl AsRef<Path>,
+    ) -> Result<(ChainSummary, Option<u32>, MixingSummary)> {
+        let db_path = data_dir.as_ref().join("chain.redb");
+        let db = ReadOnlyDatabase::open(&db_path)?;
+        let txn = db.begin_read()?;
+        let meta = match txn.open_table(META) {
+            Ok(tbl) => tbl,
+            Err(redb::TableError::TableDoesNotExist(_)) => {
+                return Ok((ChainSummary::default(), None, MixingSummary::default()));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let summary = match meta.get(META_KEY_SUMMARY)? {
+            Some(v) => decode(v.value())?,
+            None => ChainSummary::default(),
+        };
+        let mix_backfilled = meta
+            .get(META_KEY_MIXING_BACKFILLED)?
+            .map(|v| decode(v.value()))
+            .transpose()?;
+        let mix_summary = match meta.get(META_KEY_MIXING_SUMMARY)? {
+            Some(v) => decode(v.value())?,
+            None => MixingSummary::default(),
+        };
+        Ok((summary, mix_backfilled, mix_summary))
     }
 
     /// Rewinds `blocks/blkNNNNN.dat` to the exact end offset of the highest committed block
@@ -1928,12 +1970,13 @@ impl ChainStore {
     }
 
     /// Appends newly committed contiguous block headers to `spv_headers.dat` when the slab
-    /// is already aligned up to `blocks[0].height`. Any mismatch is reconciled lazily on read.
+    /// is already aligned up to `blocks[0].height`. Any mismatch (or lock contention during
+    /// an active backfill) is reconciled lazily on read.
     fn append_spv_headers_from_prepared(&self, blocks: &[PreparedBlock]) {
         let Some(first) = blocks.first() else {
             return;
         };
-        let Ok(mut file) = self.spv_headers.lock() else {
+        let Ok(mut file) = self.spv_headers.try_lock() else {
             return;
         };
         let Ok(meta) = file.metadata() else {
@@ -2059,6 +2102,17 @@ impl ChainStore {
         }
 
         Ok(Some(tip_height))
+    }
+
+    /// Synchronizes `spv_headers.dat` up to the current indexed tip so initial Web-SPV
+    /// header requests do not trigger a full backfill on the request path.
+    pub fn sync_spv_headers(&self) -> Result<()> {
+        let mut file = self
+            .spv_headers
+            .lock()
+            .map_err(|_| DbError::Invariant("spv_headers mutex poisoned".into()))?;
+        let _ = self.ensure_spv_headers_synced(&mut file)?;
+        Ok(())
     }
 
     /// Reads up to `count` (capped at [`MAX_RAW_HEADERS_BATCH`] = `50,000`) contiguous
@@ -2711,16 +2765,40 @@ impl ChainStore {
         Ok(out)
     }
 
-    /// Returns all daily chart points `(utc_day, DailyStats)` sorted ascending by day.
-    pub fn list_daily_stats(&self) -> Result<Vec<(u32, DailyStats)>> {
+    /// Returns all daily chart points `(utc_day, DailyStats)` sorted ascending by day,
+    /// reusing a tip-keyed in-memory snapshot across reads while the indexed tip is unchanged.
+    pub fn list_daily_stats_arc(&self) -> Result<Arc<Vec<(u32, DailyStats)>>> {
         let txn = self.db.begin_read()?;
+        let meta = txn.open_table(META)?;
+        let summary: ChainSummary = meta
+            .get(META_KEY_SUMMARY)?
+            .map(|v| decode(v.value()))
+            .transpose()?
+            .unwrap_or_default();
+        let cache_key = (summary.indexed_height, summary.indexed_hash);
+        if let Ok(guard) = self.daily_stats_cache.lock()
+            && let Some((cached_key, cached)) = guard.as_ref()
+            && *cached_key == cache_key
+        {
+            return Ok(Arc::clone(cached));
+        }
+
         let table = txn.open_table(CHART_DAILY)?;
         let mut out = Vec::new();
         for item in table.iter()? {
             let (k, v) = item?;
             out.push((k.value(), decode(v.value())?));
         }
-        Ok(out)
+        let arc = Arc::new(out);
+        if let Ok(mut guard) = self.daily_stats_cache.lock() {
+            *guard = Some((cache_key, Arc::clone(&arc)));
+        }
+        Ok(arc)
+    }
+
+    /// Returns all daily chart points `(utc_day, DailyStats)` sorted ascending by day.
+    pub fn list_daily_stats(&self) -> Result<Vec<(u32, DailyStats)>> {
+        Ok((*self.list_daily_stats_arc()?).clone())
     }
 
     // ── StakeShuffle / CoinShuffle++ mixing queries & backfill ───────────────
@@ -2760,16 +2838,55 @@ impl ChainStore {
         Ok(out)
     }
 
-    /// Returns all daily mixing statistics `(utc_day, DailyMixStats)` sorted ascending by day.
-    pub fn list_daily_mix_stats(&self) -> Result<Vec<(u32, DailyMixStats)>> {
+    /// Returns all daily mixing statistics `(utc_day, DailyMixStats)` sorted ascending by day,
+    /// reusing a tip- and mixing-state-keyed in-memory snapshot across reads.
+    pub fn list_daily_mix_stats_arc(&self) -> Result<Arc<Vec<(u32, DailyMixStats)>>> {
         let txn = self.db.begin_read()?;
+        let meta = txn.open_table(META)?;
+        let summary: ChainSummary = meta
+            .get(META_KEY_SUMMARY)?
+            .map(|v| decode(v.value()))
+            .transpose()?
+            .unwrap_or_default();
+        let mix_backfilled: Option<u32> = meta
+            .get(META_KEY_MIXING_BACKFILLED)?
+            .map(|v| decode(v.value()))
+            .transpose()?;
+        let mix: MixingSummary = meta
+            .get(META_KEY_MIXING_SUMMARY)?
+            .map(|v| decode(v.value()))
+            .transpose()?
+            .unwrap_or_default();
+        let cache_key = (
+            summary.indexed_height,
+            summary.indexed_hash,
+            mix_backfilled,
+            mix.total_mix_txs,
+            mix.total_mixed_split_txs,
+        );
+        if let Ok(guard) = self.daily_mix_cache.lock()
+            && let Some((cached_key, cached)) = guard.as_ref()
+            && *cached_key == cache_key
+        {
+            return Ok(Arc::clone(cached));
+        }
+
         let table = txn.open_table(MIX_DAILY)?;
         let mut out = Vec::new();
         for item in table.iter()? {
             let (k, v) = item?;
             out.push((k.value(), decode(v.value())?));
         }
-        Ok(out)
+        let arc = Arc::new(out);
+        if let Ok(mut guard) = self.daily_mix_cache.lock() {
+            *guard = Some((cache_key, Arc::clone(&arc)));
+        }
+        Ok(arc)
+    }
+
+    /// Returns all daily mixing statistics `(utc_day, DailyMixStats)` sorted ascending by day.
+    pub fn list_daily_mix_stats(&self) -> Result<Vec<(u32, DailyMixStats)>> {
+        Ok((*self.list_daily_mix_stats_arc()?).clone())
     }
 
     /// Returns the most recent UTC day's mixing statistics `(utc_day, DailyMixStats)`, if any.
@@ -2787,6 +2904,26 @@ impl ChainStore {
         let txn = self.db.begin_read()?;
         let table = txn.open_table(MIXED_UTXOS)?;
         Ok(table.get((txid.as_bytes().as_slice(), vout))?.is_some())
+    }
+
+    /// Returns active unspent mixed-UTXO flags for output indices `0..vout_count` of `txid`
+    /// using a single `redb` read transaction and contiguous B-tree range scan.
+    pub fn get_mixed_outputs(&self, txid: &Hash, vout_count: u32) -> Result<Vec<bool>> {
+        if vout_count == 0 {
+            return Ok(Vec::new());
+        }
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(MIXED_UTXOS)?;
+        let txid_bytes = txid.as_bytes().as_slice();
+        let mut out = vec![false; vout_count as usize];
+        for item in table.range((txid_bytes, 0)..(txid_bytes, vout_count))? {
+            let (k, _) = item?;
+            let (_, vout) = k.value();
+            if let Some(slot) = out.get_mut(vout as usize) {
+                *slot = true;
+            }
+        }
+        Ok(out)
     }
 
     /// Populates the additive StakeShuffle mixing tables (`mixed_utxos`, `mix_events`,

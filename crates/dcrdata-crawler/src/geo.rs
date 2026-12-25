@@ -47,6 +47,11 @@ struct IpApiBatchRow {
     asn: String,
 }
 
+fn parse_rate_limit_ttl(raw: Option<&str>) -> u64 {
+    raw.and_then(|s| s.parse::<u64>().ok())
+        .map_or(60, |v| v.min(MAX_RATE_LIMIT_TTL_SECS))
+}
+
 /// Resolves IP geolocation either from local `.mmdb` files or via cached `ip-api.com` batches.
 pub struct GeoLocator {
     city_reader: Option<maxminddb::Reader<Vec<u8>>>,
@@ -79,6 +84,7 @@ impl GeoLocator {
 
         let http = Client::builder()
             .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(format!("dcrdata/{}", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| format!("failed building HTTP client: {e}"))?;
@@ -120,21 +126,25 @@ impl GeoLocator {
             return results;
         }
 
+        let valid_ips: Vec<&str> = ips
+            .iter()
+            .map(String::as_str)
+            .filter(|s| s.parse::<IpAddr>().is_ok())
+            .collect();
+        let cached_geo = store.get_geo_batch(&valid_ips).unwrap_or_default();
+
         let mut missing: Vec<String> = Vec::new();
-        for ip_str in ips {
-            if ip_str.parse::<IpAddr>().is_err() {
-                continue;
-            }
-            match store.get_geo(ip_str) {
-                Ok(Some(rec)) if now.saturating_sub(rec.fetched_at) < self.cache_ttl_secs => {
-                    results.insert(ip_str.clone(), rec);
+        for ip_str in valid_ips {
+            match cached_geo.get(ip_str) {
+                Some(rec) if now.saturating_sub(rec.fetched_at) < self.cache_ttl_secs => {
+                    results.insert(ip_str.to_string(), rec.clone());
                 }
-                Ok(Some(stale)) => {
-                    results.insert(ip_str.clone(), stale);
-                    missing.push(ip_str.clone());
+                Some(stale) => {
+                    results.insert(ip_str.to_string(), stale.clone());
+                    missing.push(ip_str.to_string());
                 }
-                Ok(None) | Err(_) => {
-                    missing.push(ip_str.clone());
+                None => {
+                    missing.push(ip_str.to_string());
                 }
             }
         }
@@ -169,12 +179,8 @@ impl GeoLocator {
                 .get("x-rl")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok());
-            let ttl_secs = resp
-                .headers()
-                .get("x-ttl")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok())
-                .map_or(60, |v| v.min(MAX_RATE_LIMIT_TTL_SECS));
+            let ttl_secs =
+                parse_rate_limit_ttl(resp.headers().get("x-ttl").and_then(|v| v.to_str().ok()));
 
             if !resp.status().is_success() {
                 warn!("ip-api.com returned HTTP {}", resp.status());
@@ -472,6 +478,12 @@ mod tests {
         assert!(results.contains_key("1.1.1.1"));
         assert!(!results.contains_key("8.8.8.8"));
         assert!(store.get_geo("8.8.8.8").unwrap().is_none());
+        assert_eq!(
+            parse_rate_limit_ttl(Some("18446744073709551615")),
+            MAX_RATE_LIMIT_TTL_SECS
+        );
+        assert_eq!(parse_rate_limit_ttl(Some("12")), 12);
+        assert_eq!(parse_rate_limit_ttl(None), 60);
     }
 
     #[tokio::test]

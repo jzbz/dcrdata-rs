@@ -117,6 +117,8 @@ pub struct Chrome {
     pub peer_count: usize,
     /// Versioned CSS URL.
     pub css_url: String,
+    /// Versioned early theme-bootstrap JS URL.
+    pub theme_js_url: String,
     /// Versioned JS URL.
     pub js_url: String,
     /// Versioned worldmap JS URL.
@@ -149,6 +151,7 @@ impl AppState {
             header_height: fmt_int(u64::from(sync.header_height)),
             peer_count: net.summary.total_reachable,
             css_url: crate::assets::asset_url("css/main.css"),
+            theme_js_url: crate::assets::asset_url("js/theme.js"),
             js_url: crate::assets::asset_url("js/app.js"),
             map_js_url: crate::assets::asset_url("js/worldmap.js"),
             logo_url: crate::assets::asset_url("images/dcr.svg"),

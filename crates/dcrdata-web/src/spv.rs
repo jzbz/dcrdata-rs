@@ -2,8 +2,9 @@
 //! WebSocket relay (`/ws/p2p`), and stateless CORS forwarders for `dcrtime` and Politeia.
 
 use std::net::SocketAddr;
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::body::Bytes;
@@ -18,7 +19,7 @@ use dcroxide_wire::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, warn};
 
 use crate::api::{WsIpPermit, WsLimiter};
@@ -30,19 +31,92 @@ const DEFAULT_SPV_HEADERS_COUNT: u32 = 2_000;
 const MAX_SPV_HEADERS_COUNT: u32 = dcrdata_db::MAX_RAW_HEADERS_BATCH;
 /// Maximum binary WebSocket frame size accepted on `/ws/p2p` (4 MiB).
 const MAX_P2P_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// Binary frames at or above this threshold are decoded on Tokio's blocking pool.
+const BLOCKING_P2P_DECODE_THRESHOLD: usize = 64 * 1024;
 /// Maximum inventory items allowed in a client-originated `getdata` frame on `/ws/p2p`.
 const MAX_CLIENT_GETDATA_ITEMS: usize = 2_048;
+/// Sustained client binary frames/sec allowed per `/ws/p2p` session.
+const P2P_CLIENT_FRAMES_PER_SEC: f64 = 60.0;
+/// Burst client binary frames allowed per `/ws/p2p` session.
+const P2P_CLIENT_FRAMES_BURST: f64 = 180.0;
+/// Sustained `getdata` inventory items/sec allowed per `/ws/p2p` session.
+const P2P_CLIENT_GETDATA_PER_SEC: f64 = 8_192.0;
+/// Burst `getdata` inventory items allowed per `/ws/p2p` session.
+const P2P_CLIENT_GETDATA_BURST: f64 = 24_576.0;
+/// TTL for fallback `discover_candidates` results when the crawler snapshot is empty.
+const P2P_SEED_CACHE_TTL: Duration = Duration::from_secs(60);
 /// Default idle timeout for `/ws/p2p` sessions (30 minutes, covering multiple StakeShuffle epochs).
 pub(crate) const DEFAULT_P2P_WS_IDLE_TIMEOUT: Duration = Duration::from_mins(30);
 
 /// Maximum `dcrtime` JSON request body forwarded (64 KiB).
-const MAX_DCRTIME_REQ_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_DCRTIME_REQ_BYTES: usize = 64 * 1024;
 /// Maximum `dcrtime` JSON response body forwarded (2 MiB).
 const MAX_DCRTIME_RESP_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum Politeia request body forwarded (256 KiB).
-const MAX_POLITEIA_REQ_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_POLITEIA_REQ_BYTES: usize = 256 * 1024;
 /// Maximum Politeia response body forwarded (8 MiB).
 const MAX_POLITEIA_RESP_BYTES: usize = 8 * 1024 * 1024;
+
+type SeedCache = Arc<AsyncMutex<Option<(Instant, Vec<SocketAddr>)>>>;
+
+/// Shared concurrency caps, peer rotation cursor, and fallback seed cache for SPV/proxy routes.
+#[derive(Clone)]
+pub struct SpvRelayState {
+    peer_cursor: Arc<AtomicUsize>,
+    cached_seeds: SeedCache,
+    proxy_permits: Arc<Semaphore>,
+    spv_headers_permits: Arc<Semaphore>,
+}
+
+impl SpvRelayState {
+    pub(crate) fn new(max_concurrent_proxies: usize, max_concurrent_spv_headers: usize) -> Self {
+        Self {
+            peer_cursor: Arc::new(AtomicUsize::new(0)),
+            cached_seeds: Arc::new(AsyncMutex::new(None)),
+            proxy_permits: Arc::new(Semaphore::new(max_concurrent_proxies.max(1))),
+            spv_headers_permits: Arc::new(Semaphore::new(max_concurrent_spv_headers.max(1))),
+        }
+    }
+}
+
+struct P2pClientBudget {
+    frame_tokens: f64,
+    getdata_tokens: f64,
+    last_refill: Instant,
+}
+
+impl P2pClientBudget {
+    fn new() -> Self {
+        Self {
+            frame_tokens: P2P_CLIENT_FRAMES_BURST,
+            getdata_tokens: P2P_CLIENT_GETDATA_BURST,
+            last_refill: Instant::now(),
+        }
+    }
+
+    fn take(&mut self, msg: &WireMessage) -> bool {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        self.last_refill = now;
+        self.frame_tokens =
+            (self.frame_tokens + elapsed * P2P_CLIENT_FRAMES_PER_SEC).min(P2P_CLIENT_FRAMES_BURST);
+        self.getdata_tokens = (self.getdata_tokens + elapsed * P2P_CLIENT_GETDATA_PER_SEC)
+            .min(P2P_CLIENT_GETDATA_BURST);
+
+        let gd_cost = match msg {
+            WireMessage::GetData(gd) => {
+                f64::from(u32::try_from(gd.inv_list.len()).unwrap_or(u32::MAX))
+            }
+            _ => 0.0,
+        };
+        if self.frame_tokens < 1.0 || self.getdata_tokens < gd_cost {
+            return false;
+        }
+        self.frame_tokens -= 1.0;
+        self.getdata_tokens -= gd_cost;
+        true
+    }
+}
 
 fn proxy_http_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
@@ -50,6 +124,7 @@ fn proxy_http_client() -> &'static reqwest::Client {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .connect_timeout(Duration::from_secs(8))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("dcrdata/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("valid reqwest TLS client")
@@ -73,8 +148,15 @@ pub struct SpvHeadersQuery {
 /// directly from the local `ChainStore` so Web-SPV clients verify PoW & checkpoints locally.
 pub async fn spv_headers_bin(
     State(state): State<AppState>,
+    Extension(relay_state): Extension<SpvRelayState>,
     Query(q): Query<SpvHeadersQuery>,
 ) -> Response {
+    let Ok(_permit) = Arc::clone(&relay_state.spv_headers_permits).try_acquire_owned() else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many concurrent SPV header downloads",
+        );
+    };
     let from = q.from.unwrap_or(0);
     let count = q
         .count
@@ -96,10 +178,18 @@ pub async fn spv_headers_bin(
     };
 
     let header_count = bytes.len() / 180;
+    let cache_control = if header_count > 0
+        && u64::from(from).saturating_add(header_count as u64)
+            <= u64::from(tip_height.saturating_sub(64))
+    {
+        "public, max-age=3600"
+    } else {
+        "public, max-age=10"
+    };
     let mut resp = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/octet-stream")
-        .header(header::CACHE_CONTROL, "public, max-age=10")
+        .header(header::CACHE_CONTROL, cache_control)
         .body(axum::body::Body::from(bytes))
         .expect("valid binary headers response");
     let hdrs = resp.headers_mut();
@@ -228,6 +318,7 @@ pub async fn ws_p2p_handler(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
     Extension(ws_limiter): Extension<WsLimiter>,
+    Extension(relay_state): Extension<SpvRelayState>,
     headers: HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Response {
@@ -239,17 +330,17 @@ pub async fn ws_p2p_handler(
         connect_info.map(|Extension(ci)| ci.0),
         ws_limiter.trust_proxy(),
     );
-    let Some(ip_permit) = ws_limiter.try_acquire_ip(client_ip) else {
+    let Some(ip_permit) = ws_limiter.try_acquire_p2p_ip(client_ip) else {
         return (
             StatusCode::TOO_MANY_REQUESTS,
-            "too many active WebSocket connections from this IP",
+            "too many active /ws/p2p relay connections from this IP",
         )
             .into_response();
     };
-    let Some(permit) = ws_limiter.try_acquire_global() else {
+    let Some(permit) = ws_limiter.try_acquire_p2p_global() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            "too many active WebSocket connections",
+            "too many active /ws/p2p relay connections",
         )
             .into_response();
     };
@@ -263,6 +354,7 @@ pub async fn ws_p2p_handler(
             handle_ws_p2p(
                 socket,
                 state,
+                relay_state,
                 permit,
                 ip_permit,
                 send_timeout,
@@ -279,30 +371,55 @@ async fn send_ws_frame(socket: &mut WebSocket, msg: WsMessage, timeout: Duration
     )
 }
 
-async fn gather_p2p_candidates(state: &AppState) -> Vec<SocketAddr> {
-    let mut candidates = Vec::new();
+async fn gather_p2p_candidates(state: &AppState, relay_state: &SpvRelayState) -> Vec<SocketAddr> {
+    let mut eligible = Vec::new();
     let snap = state.crawler_snap.load();
     for node in &snap.nodes {
         if node.is_full_node
             && node.net_type != "onion"
             && let Ok(addr) = node.key.parse::<SocketAddr>()
-            && !candidates.contains(&addr)
+            && !eligible.contains(&addr)
         {
-            candidates.push(addr);
-            if candidates.len() >= 16 {
-                break;
-            }
+            eligible.push(addr);
         }
     }
-    if candidates.is_empty() {
-        candidates = discover_candidates(state.network, &[], 16).await;
+    if !eligible.is_empty() {
+        let shift = relay_state.peer_cursor.fetch_add(1, Ordering::Relaxed) % eligible.len();
+        eligible.rotate_left(shift);
+        eligible.truncate(16);
+        return eligible;
     }
-    candidates
+
+    let mut cache = relay_state.cached_seeds.lock().await;
+    if let Some((fetched_at, ref addrs)) = *cache
+        && fetched_at.elapsed() < P2P_SEED_CACHE_TTL
+        && !addrs.is_empty()
+    {
+        let mut rotated = addrs.clone();
+        let shift = relay_state.peer_cursor.fetch_add(1, Ordering::Relaxed) % rotated.len();
+        rotated.rotate_left(shift);
+        return rotated;
+    }
+    let discovered = discover_candidates(state.network, &[], 16).await;
+    if !discovered.is_empty() {
+        *cache = Some((Instant::now(), discovered.clone()));
+    }
+    discovered
 }
 
+async fn wait_shutdown(shutdown: &mut tokio::sync::watch::Receiver<bool>) {
+    while !*shutdown.borrow_and_update() {
+        if shutdown.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_ws_p2p(
     mut socket: WebSocket,
     state: AppState,
+    relay_state: SpvRelayState,
     _permit: OwnedSemaphorePermit,
     _ip_permit: WsIpPermit,
     send_timeout: Duration,
@@ -310,8 +427,24 @@ async fn handle_ws_p2p(
     idle_timeout: Duration,
 ) {
     let mut shutdown = state.shutdown.clone();
+    if *shutdown.borrow() {
+        let _ = send_ws_frame(
+            &mut socket,
+            WsMessage::Close(None),
+            Duration::from_millis(250),
+        )
+        .await;
+        return;
+    }
     let start_height = state.sync_status.load().indexed_height;
-    let candidates = gather_p2p_candidates(&state).await;
+    let candidates = tokio::select! {
+        biased;
+        () = wait_shutdown(&mut shutdown) => {
+            let _ = send_ws_frame(&mut socket, WsMessage::Close(None), Duration::from_millis(250)).await;
+            return;
+        }
+        cands = gather_p2p_candidates(&state, &relay_state) => cands,
+    };
     if candidates.is_empty() {
         let err = json!({ "type": "error", "error": "no reachable Decred P2P peers available" });
         let _ = send_ws_frame(
@@ -329,14 +462,20 @@ async fn handle_ws_p2p(
         return;
     }
 
-    let Ok((mut peer, info)) = connect_best_full_node(
-        &candidates,
-        state.network,
-        start_height,
-        Duration::from_secs(10),
-    )
-    .await
-    else {
+    let connect_res = tokio::select! {
+        biased;
+        () = wait_shutdown(&mut shutdown) => {
+            let _ = send_ws_frame(&mut socket, WsMessage::Close(None), Duration::from_millis(250)).await;
+            return;
+        }
+        res = connect_best_full_node(
+            &candidates,
+            state.network,
+            start_height,
+            Duration::from_secs(10),
+        ) => res,
+    };
+    let Ok((mut peer, info)) = connect_res else {
         let err =
             json!({ "type": "error", "error": "failed connecting to a Decred P2P full node" });
         let _ = send_ws_frame(
@@ -379,6 +518,7 @@ async fn handle_ws_p2p(
     ws_ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_ws_rx = tokio::time::Instant::now();
     let mut last_p2p_activity = last_ws_rx;
+    let mut client_budget = P2pClientBudget::new();
 
     loop {
         if last_p2p_activity.elapsed() >= idle_timeout {
@@ -445,8 +585,22 @@ async fn handle_ws_p2p(
                         let now = tokio::time::Instant::now();
                         last_ws_rx = now;
                         last_p2p_activity = now;
-                        match decode_and_validate_client_frame(&bytes, pver, net) {
+                        let decoded = if bytes.len() >= BLOCKING_P2P_DECODE_THRESHOLD {
+                            tokio::task::spawn_blocking(move || {
+                                decode_and_validate_client_frame(&bytes, pver, net)
+                            })
+                            .await
+                            .unwrap_or(Err("wire frame decode failed"))
+                        } else {
+                            decode_and_validate_client_frame(&bytes, pver, net)
+                        };
+                        match decoded {
                             Ok(msg) => {
+                                if !client_budget.take(&msg) {
+                                    let err = json!({ "type": "error", "error": "P2P relay rate limit exceeded" });
+                                    let _ = send_ws_frame(&mut socket, WsMessage::Text(err.to_string().into()), send_timeout).await;
+                                    break;
+                                }
                                 if let Err(e) = peer.send(&msg).await {
                                     debug!("failed forwarding client P2P frame: {e}");
                                     break;
@@ -518,6 +672,7 @@ pub fn resolve_dcrtime_upstream(action: &str, testnet: bool) -> Option<String> {
 /// timestamping and verification.
 pub async fn dcrtime_proxy(
     State(state): State<AppState>,
+    Extension(relay_state): Extension<SpvRelayState>,
     Path(action): Path<String>,
     Query(q): Query<NetworkQuery>,
     body: Bytes,
@@ -529,13 +684,25 @@ pub async fn dcrtime_proxy(
             "unsupported dcrtime action (expected 'timestamp' or 'verify')",
         );
     };
-    if body.is_empty() || body.len() > MAX_DCRTIME_REQ_BYTES {
+    if body.is_empty() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "dcrtime request body must not be empty",
+        );
+    }
+    if body.len() > MAX_DCRTIME_REQ_BYTES {
         return json_error(
             StatusCode::PAYLOAD_TOO_LARGE,
-            "dcrtime request body out of bounds",
+            "dcrtime request body exceeds size limit",
         );
     }
 
+    let Ok(_permit) = Arc::clone(&relay_state.proxy_permits).try_acquire_owned() else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many concurrent upstream proxy requests",
+        );
+    };
     forward_json_request(Method::POST, &upstream, Some(body), MAX_DCRTIME_RESP_BYTES).await
 }
 
@@ -571,6 +738,7 @@ pub fn resolve_politeia_upstream(subpath: &str, testnet: bool) -> Option<String>
 /// `records/v1/*` and `ticketvote/v1/*` endpoints.
 pub async fn politeia_proxy(
     State(state): State<AppState>,
+    Extension(relay_state): Extension<SpvRelayState>,
     method: Method,
     Path(subpath): Path<String>,
     Query(q): Query<NetworkQuery>,
@@ -596,6 +764,12 @@ pub async fn politeia_proxy(
         );
     }
 
+    let Ok(_permit) = Arc::clone(&relay_state.proxy_permits).try_acquire_owned() else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many concurrent upstream proxy requests",
+        );
+    };
     let req_body = if method == Method::POST {
         Some(body)
     } else {
@@ -631,6 +805,13 @@ async fn forward_json_request(
     };
 
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let content_type = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .filter(|ct| ct.to_ascii_lowercase().starts_with("application/json"))
+        .and_then(|ct| HeaderValue::from_str(ct).ok())
+        .unwrap_or_else(|| HeaderValue::from_static("application/json; charset=utf-8"));
     let mut out = Vec::new();
     loop {
         match resp.chunk().await {
@@ -653,7 +834,7 @@ async fn forward_json_request(
 
     Response::builder()
         .status(status)
-        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(header::CONTENT_TYPE, content_type)
         .header(header::CACHE_CONTROL, "no-store")
         .body(axum::body::Body::from(out))
         .expect("valid proxy response")

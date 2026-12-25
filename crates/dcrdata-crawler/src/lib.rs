@@ -37,6 +37,11 @@ pub use snapshot::{NetworkNode, NetworkSnapshot, NetworkSummary, RankedCount, bu
 const MAX_ONION_PER_PEER: usize = 64;
 /// Maximum clearnet (`ipv4`/`ipv6`) candidates accepted from any single peer's `addr`/`addrv2` reply.
 const MAX_CLEARNET_PER_PEER: usize = 256;
+/// Maximum age retained in `crawler.redb` `geo_cache` before pruning (30 days).
+const GEO_CACHE_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
+/// Maximum total entries retained in `crawler.redb` `geo_cache`.
+const MAX_GEO_CACHE_ENTRIES: usize = 100_000;
+
 /// Maximum non-`addr`/`addrv2` frames tolerated while waiting for peer gossip during one probe.
 const MAX_NON_ADDR_FRAMES_PER_PROBE: usize = 32;
 /// Maximum distinct ports/endpoints retained per clearnet host (or IPv6 `/64` prefix).
@@ -216,12 +221,9 @@ impl NetworkCrawler {
                     }
                 }
             } else {
-                for n in &reachable {
-                    if !geo_map.contains_key(&n.host)
-                        && let Ok(Some(g)) = self.store.get_geo(&n.host)
-                    {
-                        geo_map.insert(n.host.clone(), g);
-                    }
+                let hosts: Vec<&str> = reachable.iter().map(|n| n.host.as_str()).collect();
+                if let Ok(batch) = self.store.get_geo_batch(&hosts) {
+                    geo_map = batch;
                 }
             }
         }
@@ -571,10 +573,17 @@ impl NetworkCrawler {
         let prune_cutoff = finish_now.saturating_sub(self.cfg.prune_after_secs);
         nodes.retain(|_, n| n.last_success >= prune_cutoff || n.last_seen >= prune_cutoff);
 
-        // 5. Persist node table to `crawler.redb`.
+        // 5. Persist node table to `crawler.redb` and prune ancient `geo_cache` rows.
         let all_nodes: Vec<CrawledNode> = nodes.values().cloned().collect();
         if let Err(e) = self.store.save_nodes(&all_nodes) {
             warn!("failed saving crawled nodes to crawler.redb: {e}");
+        }
+        let geo_prune_cutoff = finish_now.saturating_sub(GEO_CACHE_RETENTION_SECS);
+        if let Err(e) = self
+            .store
+            .prune_geo_older_than(geo_prune_cutoff, MAX_GEO_CACHE_ENTRIES)
+        {
+            warn!("failed pruning geo_cache in crawler.redb: {e}");
         }
 
         // 6. Select recently reachable nodes and geolocate their unique IPs.
@@ -1379,6 +1388,89 @@ mod tests {
         assert!(
             persisted.iter().all(|n| n.net_type != "onion"),
             "gossiped .onion addresses must not be admitted when Tor probing is disabled"
+        );
+
+        // 4. With Tor enabled (SOCKS5 proxy configured), gossiped `.onion` addresses on the
+        //    network default port are admitted while non-default ports (e.g. 12345) are dropped.
+        let peer2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer2_addr = peer2_listener.local_addr().unwrap();
+        let net2 = DcrNetwork::Simnet.currency_net();
+        let default_port = DcrNetwork::Simnet.default_p2p_port();
+        tokio::spawn(async move {
+            let (mut sock, _) = peer2_listener.accept().await.unwrap();
+            let _ = read_wire(&mut sock, net2).await;
+            write_wire(
+                &mut sock,
+                &Message::Version(MsgVersion {
+                    protocol_version: 13,
+                    services: ServiceFlag::NODE_NETWORK,
+                    timestamp: 1_750_000_000,
+                    addr_you: dcroxide_wire::NetAddress::default(),
+                    addr_me: dcroxide_wire::NetAddress::default(),
+                    nonce: 2,
+                    user_agent: "/dcrd:2.1.0/".into(),
+                    last_block: 100,
+                    disable_relay_tx: false,
+                }),
+                net2,
+            )
+            .await;
+            write_wire(&mut sock, &Message::VerAck, net2).await;
+            while let Some(msg) = read_wire(&mut sock, net2).await {
+                if matches!(msg, Message::GetAddr) {
+                    write_wire(
+                        &mut sock,
+                        &Message::AddrV2(MsgAddrV2 {
+                            addr_list: vec![
+                                NetAddressV2 {
+                                    timestamp: 1_750_000_000,
+                                    services: ServiceFlag::NODE_NETWORK,
+                                    addr_type: NetAddressType::TOR_V3,
+                                    encoded_addr: vec![0x33; 32],
+                                    port: default_port,
+                                },
+                                NetAddressV2 {
+                                    timestamp: 1_750_000_000,
+                                    services: ServiceFlag::NODE_NETWORK,
+                                    addr_type: NetAddressType::TOR_V3,
+                                    encoded_addr: vec![0x44; 32],
+                                    port: 12345,
+                                },
+                            ],
+                        }),
+                        net2,
+                    )
+                    .await;
+                    break;
+                }
+            }
+        });
+        let dir2 = tempdir().unwrap();
+        let store2 = Arc::new(CrawlerStore::open(dir2.path()).unwrap());
+        let mut cfg2 = CrawlerConfig::for_network(DcrNetwork::Simnet);
+        cfg2.probe_timeout = Duration::from_secs(2);
+        cfg2.onion_timeout = Duration::from_millis(150);
+        cfg2.addr_wait = Duration::from_millis(500);
+        cfg2.skip_geo = true;
+        // Dummy unreachable local SOCKS5 port enables Tor candidate admission without network I/O.
+        cfg2.socks5_proxy = Some("127.0.0.1:1".parse().unwrap());
+        cfg2.seed_peers = parse_crawl_seeds(&[peer2_addr.to_string()]).unwrap();
+        let (crawler2, _snap2) = NetworkCrawler::new(cfg2, Arc::clone(&store2)).unwrap();
+        let (_stop2_tx, stop2_rx) = watch::channel(false);
+        let _ = crawler2.crawl_once(&stop2_rx).await;
+
+        let persisted2 = store2.load_nodes().unwrap();
+        let expected_good = encode_tor_v3_hostname(&[0x33; 32]).unwrap();
+        let expected_bad = encode_tor_v3_hostname(&[0x44; 32]).unwrap();
+        assert!(
+            persisted2
+                .iter()
+                .any(|n| n.host == expected_good && n.port == default_port),
+            "default-port .onion gossip must be admitted when Tor is enabled"
+        );
+        assert!(
+            persisted2.iter().all(|n| n.host != expected_bad),
+            "non-default-port .onion gossip must be rejected even when Tor is enabled"
         );
     }
 

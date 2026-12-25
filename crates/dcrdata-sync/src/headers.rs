@@ -734,11 +734,13 @@ pub async fn sync_headers_from_peer(
                         }
                         match other {
                             Message::Addr(addrs) => {
+                                let default_port = network.default_p2p_port();
                                 for a in addrs.addr_list {
                                     if report.discovered_peers.len() >= MAX_DISCOVERED_PEERS {
                                         break;
                                     }
                                     if let Some(sock) = net_addr_to_socket(&a)
+                                        && sock.port() == default_port
                                         && is_routable_clearnet(sock.ip())
                                     {
                                         report.discovered_peers.push(sock);
@@ -746,11 +748,12 @@ pub async fn sync_headers_from_peer(
                                 }
                             }
                             Message::AddrV2(addrs) => {
+                                let default_port = network.default_p2p_port();
                                 for a in addrs.addr_list {
                                     if report.discovered_peers.len() >= MAX_DISCOVERED_PEERS {
                                         break;
                                     }
-                                    if a.port == 0 {
+                                    if a.port != default_port {
                                         continue;
                                     }
                                     let sock = match a.addr_type {
@@ -1082,14 +1085,8 @@ mod tests {
             assert!(verify_header_contextual(&mut view, &h1_future, 1, network, now_secs).is_err());
         }
 
-        // Persist heights 1..=20 spaced 0s apart (faster than 1s target) after height 1,
-        // wait: MTP requires strictly > median of last 11, so space by 1s for 1..=12 then
-        // check ASERT tightens difficulty when blocks arrive faster than ideal schedule.
+        // Stage height 1 and verify that a mismatched difficulty bits value is rejected at height 2.
         let mut staged = vec![(1u32, header_meta_from_wire(&h1, network, [0u8; 32]))];
-        // Jump ahead: height 2..=12 with 1s spacing -> ideal == actual -> bits == pow_limit_bits.
-        // Wait: if height 1 has ts = T, height 2 has ts = T+1, height 3 has ts = T+1 (still > MTP=T)...
-        // Even simpler: start height 1 at a harder difficulty (bits = 0x1d00ffff on mainnet/regnet)
-        // OR on Simnet verify that a wrong bits value is rejected at height 2!
         let h2_wrong_bits = dummy_header(h1.block_hash(), 2, h1.timestamp + 60, 0x1d00_ffff);
         {
             let mut view = HeaderView::new(&store, 0, &staged, &mut cache, network);

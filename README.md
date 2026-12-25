@@ -17,7 +17,7 @@ Every consensus block and transaction across both the **Regular** and **Stake / 
 
 - **Transaction Index (`tx_loc` + `blocks/blkNNNNN.dat`)**: Maps every 32-byte `txid` to its `(height, tree, tx_index, kind, disapproved, fee, in/out totals)` record and paired LZ4-compressed raw block slice for full wire `MsgTx` decoding (inputs, scripts, outputs, `SSGen` vote bits).
 - **Forward Spend Index (`spent_by`)**: Permanently records `(txid, vout) -> (spending_txid, vin)` so historical transaction outputs link directly to the transaction that spent them.
-- **Address & UTXO Indexes (`addr_summary`, `addr_txs`, `addr_utxos`, `utxos`)**: Maintains O(1) per-address balance, received/spent totals, transaction counts, and UTXO counts alongside full reverse-chronological per-address transaction history (with streaming `/download/address/{addr}.csv` export) and the active UTXO set.
+- **Address & UTXO Indexes (`addr_summary`, `addr_txs`, `addr_utxos`, `utxos`)**: Maintains O(1) per-address balance, received/spent totals, transaction counts, and UTXO counts alongside full reverse-chronological per-address transaction history (with `/download/address/{addr}.csv` export, up to 10,000 rows) and the active UTXO set.
 - **Governance, Treasury & Reorg Undo (`treasury_events`, `vote_tallies`, `chart_daily`, `undo_log`)**: Indexes `TAdd`/`TSpend` treasury flows, consensus agenda vote tallies, daily chain series, and a rolling 200-block undo log for atomic reorgs and stakeholder regular-tree disapprovals.
 
 ### Expected Mainnet Disk Footprint (~25–35 GB)

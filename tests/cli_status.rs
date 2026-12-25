@@ -78,6 +78,34 @@ fn status_subcommand_does_not_create_databases_on_missing_or_sync_only_dir() {
         !sync_only.join("crawler.redb").exists(),
         "status must not create crawler.redb when absent"
     );
+
+    // 3. `status` must open strictly read-only: removing `spv_headers.dat` and planting an
+    //    orphaned `blocks/blk00001.dat` must leave both untouched.
+    let spv_path = sync_only.join("spv_headers.dat");
+    let _ = fs::remove_file(&spv_path);
+    let orphan_seg = sync_only.join("blocks").join("blk00001.dat");
+    fs::write(&orphan_seg, b"orphan-must-stay").unwrap();
+
+    let out_ro = Command::new(bin)
+        .args([
+            "--network",
+            "sim",
+            "--data-dir",
+            sync_only.to_str().unwrap(),
+            "status",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_ro.status.success(),
+        "read-only status failed: {}",
+        String::from_utf8_lossy(&out_ro.stderr)
+    );
+    assert!(!spv_path.exists(), "status must not create spv_headers.dat");
+    assert!(
+        orphan_seg.exists(),
+        "status must not truncate or remove orphaned segment files"
+    );
 }
 
 #[test]

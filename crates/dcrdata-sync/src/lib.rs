@@ -252,11 +252,16 @@ impl SyncEngine {
 
     /// Runs continuously until `shutdown` transitions to `true`.
     pub async fn run_forever(&self, mut shutdown: watch::Receiver<bool>) {
+        /// Minimum cooldown between tip-notify-triggered sync cycles so an unauthenticated peer
+        /// spamming bogus `Inv(BLOCK)` or `Headers` cannot bypass `poll_interval` continuously.
+        const MIN_TIP_NOTIFY_INTERVAL: Duration = Duration::from_secs(3);
+
         let mut tip_notify = self.tip_notify.clone();
         loop {
             if *shutdown.borrow() {
                 break;
             }
+            let cycle_started = std::time::Instant::now();
             match self.sync_once(&shutdown).await {
                 Ok(snap) => {
                     info!(
@@ -270,12 +275,17 @@ impl SyncEngine {
                 }
             }
 
+            let tip_cooldown = MIN_TIP_NOTIFY_INTERVAL.min(self.cfg.poll_interval);
             tokio::select! {
                 () = tokio::time::sleep(self.cfg.poll_interval) => {}
                 () = wait_for_shutdown(&mut shutdown) => break,
                 () = async {
                     if let Some(rx) = tip_notify.as_mut() {
                         let _ = rx.changed().await;
+                        let remaining = tip_cooldown.saturating_sub(cycle_started.elapsed());
+                        if !remaining.is_zero() {
+                            tokio::time::sleep(remaining).await;
+                        }
                     } else {
                         std::future::pending::<()>().await;
                     }
@@ -866,6 +876,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let network = DcrNetwork::Simnet;
         let net = network.currency_net();
+        let default_port = network.default_p2p_port();
         let store = ChainStore::open(dir.path(), network, 8 * 1024 * 1024).unwrap();
 
         // 1. Protocol v11 peer sending legacy `MsgAddr`.
@@ -899,15 +910,20 @@ mod tests {
             while let Some(msg) = read_wire_msg(&mut sock, net).await {
                 if matches!(msg, Message::GetHeaders(_)) {
                     let legacy_addrs = [
-                        "127.0.0.1:9108",
-                        "10.0.0.5:9108",
-                        "192.0.0.1:9108",
-                        "198.18.0.1:9108",
-                        "240.0.0.1:9108",
-                        "95.179.153.189:9108",
+                        ("127.0.0.1", default_port),
+                        ("10.0.0.5", default_port),
+                        ("192.0.0.1", default_port),
+                        ("198.18.0.1", default_port),
+                        ("240.0.0.1", default_port),
+                        // Public IP on a non-default port must be rejected.
+                        ("95.179.153.189", 80),
+                        ("95.179.153.189", 9108),
+                        ("95.179.153.189", default_port),
                     ]
                     .into_iter()
-                    .map(|s| crate::socket_to_net_addr(s.parse().unwrap()))
+                    .map(|(ip, port)| {
+                        crate::socket_to_net_addr(SocketAddr::new(ip.parse().unwrap(), port))
+                    })
                     .collect();
                     let _ = sock
                         .write_all(
@@ -965,21 +981,25 @@ mod tests {
             while let Some(msg) = read_wire_msg(&mut sock, net).await {
                 if matches!(msg, Message::GetHeaders(_)) {
                     let v2_addrs = [
-                        "::1",
-                        "fe80::1",
-                        "fc00::1",
-                        "2001:db8::1",
-                        "2606:4700:4700::1111",
+                        ("::1", default_port),
+                        ("fe80::1", default_port),
+                        ("fc00::1", default_port),
+                        ("2001:db8::1", default_port),
+                        ("64:ff9b::1", default_port),
+                        ("2002:0102:0304::1", default_port),
+                        // Public IPv6 on a non-default port must be rejected.
+                        ("2606:4700:4700::1111", 443),
+                        ("2606:4700:4700::1111", default_port),
                     ]
                     .into_iter()
-                    .map(|s| {
+                    .map(|(s, port)| {
                         let v6: Ipv6Addr = s.parse().unwrap();
                         NetAddressV2 {
                             timestamp: 1_700_000_000,
                             services: ServiceFlag::NODE_NETWORK,
                             addr_type: NetAddressType::IPV6,
                             encoded_addr: v6.octets().to_vec(),
-                            port: 9108,
+                            port,
                         }
                     })
                     .collect();
@@ -1015,7 +1035,10 @@ mod tests {
             .unwrap();
         assert_eq!(
             report11.discovered_peers,
-            vec!["95.179.153.189:9108".parse::<SocketAddr>().unwrap()]
+            vec![SocketAddr::new(
+                "95.179.153.189".parse().unwrap(),
+                default_port
+            )]
         );
 
         let (mut peer12, _) =
@@ -1027,7 +1050,10 @@ mod tests {
             .unwrap();
         assert_eq!(
             report12.discovered_peers,
-            vec!["[2606:4700:4700::1111]:9108".parse::<SocketAddr>().unwrap()]
+            vec![SocketAddr::new(
+                "2606:4700:4700::1111".parse().unwrap(),
+                default_port
+            )]
         );
 
         let seeder_body = br#"{"host":"198.18.0.1:9108","services":1}{"host":"[2001:db8::1]:9108","services":1}{"host":"95.179.153.189:9108","services":1}"#;
@@ -1523,7 +1549,7 @@ mod tests {
             stop_rx,
         ));
 
-        let (requested, relay_latency, pong_nonce, in_mempool_after_getdata, evicted_after_reject) =
+        let (requested, relay_latency, pong_nonce, in_mempool_after_getdata, evicted_after_remove) =
             tokio::time::timeout(Duration::from_secs(5), done_rx)
                 .await
                 .expect("mock peer interaction timed out")
@@ -1543,8 +1569,8 @@ mod tests {
             "locally broadcast tx served on GetData should be tracked in mempool"
         );
         assert!(
-            evicted_after_reject,
-            "peer Reject for tx should evict it from mempool and broadcast queue"
+            evicted_after_remove,
+            "local broadcaster.remove + mempool.evict_confirmed should evict tx from both"
         );
     }
 
@@ -2029,16 +2055,55 @@ mod tests {
             .unwrap();
             let _ = sock.write_all(&reject_bytes).await;
             let _ = sock.flush().await;
-            // Wait for the client to process the frame (either disconnecting on obsolete
-            // `reject` or ignoring it and answering the follow-up `Ping`).
+            // Wait for the client to process the frame: `dcroxide-wire` treats `reject` as
+            // write-only on the read path (`ErrUnknownCmd`, matching `dcrd`), so the client
+            // closes the socket cleanly (EOF); if a future version decodes `reject`, it must
+            // ignore it and answer our follow-up `Ping` with `Pong(0x4242)`.
             write_wire_msg(
                 &mut sock,
                 &Message::Ping(dcroxide_wire::MsgPing { nonce: 0x4242 }),
                 net,
             )
             .await;
-            let _ = read_wire_msg(&mut sock, net).await;
-            let _ = done_tx.send(true);
+            let mut hdr_buf = [0u8; MESSAGE_HEADER_SIZE];
+            let peer_handled_reject: std::result::Result<(), String> =
+                match sock.read_exact(&mut hdr_buf).await {
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        Ok(())
+                    }
+                    Ok(_) => match read_message_header(&hdr_buf, 7, net) {
+                        Ok(hdr) => {
+                            let mut frame =
+                                vec![0u8; MESSAGE_HEADER_SIZE + hdr.payload_len as usize];
+                            frame[..MESSAGE_HEADER_SIZE].copy_from_slice(&hdr_buf);
+                            let body_res = if hdr.payload_len == 0 {
+                                Ok(())
+                            } else {
+                                sock.read_exact(&mut frame[MESSAGE_HEADER_SIZE..])
+                                    .await
+                                    .map(|_| ())
+                            };
+                            match body_res {
+                                Ok(()) => match read_message(&frame, 7, net) {
+                                    Ok((Message::Pong(p), _)) if p.nonce == 0x4242 => Ok(()),
+                                    Ok((other, _)) => {
+                                        Err(format!("expected Pong(0x4242), got {other:?}"))
+                                    }
+                                    Err(e) => Err(format!("failed decoding follow-up frame: {e}")),
+                                },
+                                Err(e) => Err(format!("failed reading follow-up body: {e}")),
+                            }
+                        }
+                        Err(e) => Err(format!("failed decoding follow-up header: {e}")),
+                    },
+                    Err(e) => Err(format!("unexpected socket error: {e}")),
+                };
+            let _ = done_tx.send(peer_handled_reject);
         });
 
         let (events_tx, _) = broadcast::channel(16);
@@ -2059,11 +2124,14 @@ mod tests {
             stop_rx,
         ));
 
-        let pong_ok = tokio::time::timeout(Duration::from_secs(5), done_rx)
+        let peer_handled_reject = tokio::time::timeout(Duration::from_secs(5), done_rx)
             .await
             .unwrap()
             .unwrap();
-        assert!(pong_ok);
+        assert!(
+            peer_handled_reject.is_ok(),
+            "client must disconnect cleanly on write-only reject or answer follow-up Ping(0x4242): {peer_handled_reject:?}"
+        );
         let _ = stop_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), pool_task).await;
 
@@ -2162,8 +2230,9 @@ mod tests {
         .unwrap_err();
         flood_srv.abort();
         assert!(
-            matches!(err, SyncError::Protocol(_)),
-            "expected protocol failure on unexpected block flood, got: {err}"
+            matches!(err, SyncError::Protocol(_))
+                && err.to_string().contains("before reaching target height"),
+            "expected worker exit protocol failure after unexpected block flood, got: {err}"
         );
     }
 
@@ -2634,6 +2703,11 @@ mod tests {
             "NoWitness orphan must not poison the orphan slot for the real Full child transaction"
         );
         assert!(mp_orph.contains(&full_child.tx_hash()));
+        assert_eq!(
+            mp_orph.get(&full_child.tx_hash()).unwrap().tx.ser_type,
+            TxSerializeType::Full,
+            "stored child transaction must retain Full serialization"
+        );
     }
 
     #[tokio::test]

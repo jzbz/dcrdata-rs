@@ -62,7 +62,7 @@ To sit your explorer (for example `data.dcr.pw`) behind Cloudflare:
 
 1. Point your Cloudflare `A`/`AAAA` record at the VPS (**DNS-only** first so Caddy can issue its Let's Encrypt cert, then flip to **Proxied**, or use a Cloudflare Origin Certificate).
 2. Set SSL/TLS mode to **Full (strict)**.
-3. Remove the `# Managed by dcrdata-rs deploy.sh` first line from `/etc/caddy/Caddyfile` (so future upgrades preserve your edit) and forward `Cf-Connecting-Ip` as `X-Real-IP`:
+3. Remove the `# Managed by dcrdata-rs deploy.sh` first line from `/etc/caddy/Caddyfile` (so future upgrades preserve your edit) and forward `Cf-Connecting-Ip` as `X-Real-IP` (`--trust-proxy` reads only `X-Real-IP`, ignoring `X-Forwarded-For` to prevent spoofing):
 
 ```caddyfile
 data.dcr.pw {
@@ -123,4 +123,4 @@ Pass via `--extra-args` on `deploy.sh` or edit `/etc/default/dcrdata` and restar
 - `DCRDATA_CACHE_MB=1024` — increase `redb` cache during Initial Block Download (IBD) for faster indexing.
 - Tor v3 `.onion` probing is **enabled by default** via the embedded pure-Rust Arti client (state/cache under `/var/lib/dcrdata/arti`). Pass `--no-tor` (or `DCRDATA_NO_TOR=true`) to disable Tor probing, or `--socks5 127.0.0.1:9050` to use an external Tor daemon instead.
 - `--crawl-seed <host[:port]>` (repeatable or comma-separated, or `DCRDATA_CRAWL_SEEDS=...`) — explicitly seed clearnet or Tor v3 `.onion` peers into the network crawler (useful for bootstrapping Tor `.onion` discovery).
-- `--geoip-city /path/to/City.mmdb --geoip-asn /path/to/ASN.mmdb` — switch from cached `ip-api.com` batch lookups to local offline `.mmdb` databases.
+- `--geoip-city /path/to/City.mmdb --geoip-asn /path/to/ASN.mmdb` — switch from cached `ip-api.com` batch lookups (which use plaintext HTTP on `ip-api.com`'s free tier) to local offline `.mmdb` databases for private, tamper-resistant geolocation.

@@ -2055,4 +2055,82 @@ mod tests {
         assert_eq!(after_rb.last_sbits, 100_0000_0000);
         assert_eq!(after_rb.last_pool_size, 40_000);
     }
+
+    #[test]
+    fn read_only_status_leaves_orphan_segments_and_daily_cache_invalidates_on_reorg() {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), DcrNetwork::Simnet, 8 * 1024 * 1024).unwrap();
+        let genesis = DcrNetwork::Simnet.params().genesis_block.clone();
+        let alice = [0x44u8; 20];
+        let mut cb1 = make_coinbase(1, p2pkh_script(alice), 50_0000_0000);
+        cb1.lock_time = 1;
+        let mut blk1a = make_block(&genesis, 1, 1_700_086_400, 0x0001, vec![cb1], vec![]);
+        blk1a.header.bits = 0x1b01_ffff;
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1a)])
+            .unwrap();
+        store.sync_spv_headers().unwrap();
+
+        let day = (1_700_086_400u64 / 86_400) as u32;
+        let cached_a = store.list_daily_stats_arc().unwrap();
+        let cached_a2 = store.list_daily_stats_arc().unwrap();
+        assert!(
+            std::sync::Arc::ptr_eq(&cached_a, &cached_a2),
+            "unchanged tip should reuse cached daily stats Arc"
+        );
+        assert_eq!(
+            cached_a
+                .iter()
+                .find(|&&(d, _)| d == day)
+                .unwrap()
+                .1
+                .last_bits,
+            0x1b01_ffff
+        );
+
+        // Equal-height reorg with different block hash/bits must invalidate the daily cache.
+        store.rollback_to_height(0).unwrap();
+        let mut cb1b = make_coinbase(1, p2pkh_script(alice), 50_0000_0000);
+        cb1b.lock_time = 99;
+        let mut blk1b = make_block(&genesis, 1, 1_700_086_400, 0x0001, vec![cb1b], vec![]);
+        blk1b.header.bits = 0x1b02_ffff;
+        store.connect_blocks_batch(&[(1, &blk1b)]).unwrap();
+
+        let cached_b = store.list_daily_stats_arc().unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&cached_a, &cached_b));
+        assert_eq!(
+            cached_b
+                .iter()
+                .find(|&&(d, _)| d == day)
+                .unwrap()
+                .1
+                .last_bits,
+            0x1b02_ffff
+        );
+
+        // get_mixed_outputs agrees with is_mixed_utxo on empty/unmixed outputs.
+        let txid = blk1b.transactions[0].tx_hash();
+        let flags = store.get_mixed_outputs(&txid, 2).unwrap();
+        assert_eq!(flags, vec![false, false]);
+
+        drop(store);
+
+        // Remove spv_headers.dat and plant an orphaned higher segment: read-only status must NOT
+        // recreate spv_headers.dat or delete blk00001.dat.
+        let spv_path = dir.path().join("spv_headers.dat");
+        let _ = std::fs::remove_file(&spv_path);
+        let orphan_seg = dir.path().join("blocks").join("blk00001.dat");
+        std::fs::write(&orphan_seg, b"keep me").unwrap();
+
+        let (summary, _, _) = ChainStore::read_status_read_only(dir.path()).unwrap();
+        assert_eq!(summary.indexed_height, Some(1));
+        assert!(
+            !spv_path.exists(),
+            "read_status_read_only must not create spv_headers.dat"
+        );
+        assert!(
+            orphan_seg.exists(),
+            "read_status_read_only must not truncate or delete orphaned segments"
+        );
+    }
 }

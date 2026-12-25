@@ -140,10 +140,45 @@ pub fn is_routable_clearnet(ip: IpAddr) -> bool {
                 return false;
             }
             let seg = v6.segments();
+            // ULA (fc00::/7) and link-local (fe80::/10)
             if (seg[0] & 0xfe00) == 0xfc00 || (seg[0] & 0xffc0) == 0xfe80 {
                 return false;
             }
-            if seg[0] == 0x2001 && seg[1] == 0x0db8 {
+            // Deprecated IPv4-compatible (::/96)
+            if seg[0] == 0
+                && seg[1] == 0
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0
+                && seg[5] == 0
+            {
+                return false;
+            }
+            // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+            if seg[0] == 0x0064
+                && seg[1] == 0xff9b
+                && (seg[2] == 0x0001 || (seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0))
+            {
+                return false;
+            }
+            // Discard-only (100::/64)
+            if seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 {
+                return false;
+            }
+            // Teredo (2001::/32), benchmarking (2001:2::/48), Orchid/Orchidv2 (2001:10::/28, 2001:20::/28),
+            // and documentation (2001:db8::/32)
+            if seg[0] == 0x2001
+                && (seg[1] == 0x0000
+                    || (seg[1] == 0x0002 && seg[2] == 0)
+                    || (seg[1] & 0xfff0) == 0x0010
+                    || (seg[1] & 0xfff0) == 0x0020
+                    || seg[1] == 0x0db8)
+            {
+                return false;
+            }
+            // 6to4 (2002::/16), RFC 9637 documentation (3fff::/20), and SRv6 (5f00::/16)
+            if seg[0] == 0x2002 || (seg[0] == 0x3fff && (seg[1] & 0xf000) == 0) || seg[0] == 0x5f00
+            {
                 return false;
             }
             true
@@ -370,7 +405,29 @@ pub async fn connect_best_full_node(
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-    use super::canonical_ip_subnet;
+    use super::{canonical_ip_subnet, is_routable_clearnet};
+
+    #[test]
+    fn is_routable_clearnet_rejects_special_purpose_and_embedded_ipv6_ranges() {
+        for addr in [
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::10.0.0.1",
+            "::169.254.169.254",
+            "100::1",
+            "2001::1",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:20::1",
+            "2001:db8::1",
+            "2002:7f00:0001::1",
+            "3fff::1",
+            "5f00::1",
+        ] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(!is_routable_clearnet(ip), "expected {addr} to be rejected");
+        }
+        assert!(is_routable_clearnet("2606:4700::1".parse().unwrap()));
+    }
 
     #[test]
     fn canonical_ip_subnet_unwraps_v4_mapped_and_masks_v6_slash_64() {

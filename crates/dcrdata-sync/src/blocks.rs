@@ -560,38 +560,33 @@ impl LazyChunkQueue {
         Ok(())
     }
 
-    fn peek_front_height(&mut self) -> Option<u32> {
+    fn peek_front_height(&mut self) -> Result<Option<u32>> {
         if let Some(h) = self
             .requeued
             .front()
             .and_then(|c| c.first())
             .map(|&(h, _)| h)
         {
-            return Some(h);
+            return Ok(Some(h));
         }
-        if self.prefetched.is_empty()
-            && self.next_load_height <= self.target_height
-            && self.refill_if_needed().is_err()
-        {
-            return None;
+        if self.prefetched.is_empty() && self.next_load_height <= self.target_height {
+            self.refill_if_needed()?;
         }
-        self.prefetched
+        Ok(self
+            .prefetched
             .front()
             .and_then(|c| c.first())
-            .map(|&(h, _)| h)
+            .map(|&(h, _)| h))
     }
 
-    fn pop_front(&mut self) -> Option<Vec<(u32, Hash)>> {
+    fn pop_front(&mut self) -> Result<Option<Vec<(u32, Hash)>>> {
         if let Some(c) = self.requeued.pop_front() {
-            return Some(c);
+            return Ok(Some(c));
         }
-        if self.prefetched.is_empty()
-            && self.next_load_height <= self.target_height
-            && self.refill_if_needed().is_err()
-        {
-            return None;
+        if self.prefetched.is_empty() && self.next_load_height <= self.target_height {
+            self.refill_if_needed()?;
         }
-        self.prefetched.pop_front()
+        Ok(self.prefetched.pop_front())
     }
 
     fn requeue(&mut self, chunk: Vec<(u32, Hash)>) {
@@ -677,7 +672,7 @@ pub(crate) async fn sync_blocks_to_height_with_hooks(
                 peer_timeout,
                 shutdown,
             )
-            .await;
+            .await
         }));
     }
     drop(tx);
@@ -923,7 +918,11 @@ pub(crate) async fn sync_blocks_to_height_with_hooks(
 
     drop(rx);
     for h in handles {
-        let _ = h.await;
+        if let Ok(Err(e)) = h.await
+            && sync_res.is_ok()
+        {
+            sync_res = Err(e);
+        }
     }
 
     sync_res?;
@@ -990,7 +989,7 @@ async fn download_worker(
     max_buffered: usize,
     peer_timeout: Duration,
     shutdown: watch::Receiver<bool>,
-) {
+) -> Result<()> {
     let mut peer_idx = worker_id % candidates.len();
     let mut conn_opt = None;
     let mut consecutive_failures = 0usize;
@@ -998,7 +997,7 @@ async fn download_worker(
 
     loop {
         if *stop_rx.borrow_and_update() {
-            return;
+            return Ok(());
         }
 
         // Pop the next chunk, always allowing chunks within the active batch `commit_horizon`
@@ -1006,20 +1005,20 @@ async fn download_worker(
         let chunk_opt = {
             let mut q = queue.lock().await;
             let horizon = commit_horizon.load(Ordering::Acquire);
-            let front_needed_for_commit = q.peek_front_height().is_some_and(|h| h < horizon);
+            let front_needed_for_commit = q.peek_front_height()?.is_some_and(|h| h < horizon);
             if !front_needed_for_commit && buffered_count.load(Ordering::Relaxed) >= max_buffered {
                 drop(q);
                 tokio::select! {
                     biased;
-                    () = crate::wait_for_shutdown(&mut stop_rx) => return,
+                    () = crate::wait_for_shutdown(&mut stop_rx) => return Ok(()),
                     () = tokio::time::sleep(Duration::from_millis(25)) => {}
                 }
                 continue;
             }
-            q.pop_front()
+            q.pop_front()?
         };
         let Some(chunk) = chunk_opt else {
-            return;
+            return Ok(());
         };
 
         // Ensure we hold a live full-node connection.
@@ -1029,7 +1028,7 @@ async fn download_worker(
                 if *stop_rx.borrow_and_update() {
                     let mut q = queue.lock().await;
                     q.requeue(chunk);
-                    return;
+                    return Ok(());
                 }
                 let addr = candidates[peer_idx % candidates.len()];
                 peer_idx = peer_idx.wrapping_add(1);
@@ -1038,7 +1037,7 @@ async fn download_worker(
                     () = crate::wait_for_shutdown(&mut stop_rx) => {
                         let mut q = queue.lock().await;
                         q.requeue(chunk);
-                        return;
+                        return Ok(());
                     }
                     res = connect_peer(addr, network, 0, peer_timeout) => res,
                 };
@@ -1066,11 +1065,11 @@ async fn download_worker(
                 }
                 if consecutive_failures >= 3 {
                     warn!("worker {worker_id} could not connect to any full peer, exiting");
-                    return;
+                    return Ok(());
                 }
                 tokio::select! {
                     biased;
-                    () = crate::wait_for_shutdown(&mut stop_rx) => return,
+                    () = crate::wait_for_shutdown(&mut stop_rx) => return Ok(()),
                     () = tokio::time::sleep(Duration::from_secs(2)) => {}
                 }
                 continue;
@@ -1090,14 +1089,14 @@ async fn download_worker(
                     buffered_count.fetch_add(1, Ordering::Relaxed);
                     if tx.send(pb).await.is_err() {
                         buffered_count.fetch_sub(1, Ordering::Relaxed);
-                        return;
+                        return Ok(());
                     }
                 }
             }
             Err(SyncError::Shutdown) => {
                 let mut q = queue.lock().await;
                 q.requeue(chunk);
-                return;
+                return Ok(());
             }
             Err(e) => {
                 debug!("worker {worker_id} chunk download failed: {e}");
@@ -1109,7 +1108,7 @@ async fn download_worker(
                 }
                 if consecutive_failures >= candidates.len().saturating_mul(2).max(6) {
                     warn!("worker {worker_id} hit retry limit, exiting");
-                    return;
+                    return Ok(());
                 }
             }
         }
@@ -1196,6 +1195,12 @@ async fn fetch_chunk(
                 }
             }
             Message::GetData(gd) => {
+                non_matching += 1;
+                if non_matching > MAX_NON_BLOCK_FRAMES_PER_CHUNK {
+                    return Err(SyncError::Protocol(
+                        "too many non-block frames while waiting for chunk".into(),
+                    ));
+                }
                 if !gd.inv_list.is_empty() {
                     conn.send(&Message::NotFound(MsgNotFound {
                         inv_list: gd.inv_list,
@@ -1204,14 +1209,13 @@ async fn fetch_chunk(
                 }
             }
             other => {
-                if !conn.answer_peer_query(&other).await? {
-                    non_matching += 1;
-                    if non_matching > MAX_NON_BLOCK_FRAMES_PER_CHUNK {
-                        return Err(SyncError::Protocol(
-                            "too many non-block frames while waiting for chunk".into(),
-                        ));
-                    }
+                non_matching += 1;
+                if non_matching > MAX_NON_BLOCK_FRAMES_PER_CHUNK {
+                    return Err(SyncError::Protocol(
+                        "too many non-block frames while waiting for chunk".into(),
+                    ));
                 }
+                let _ = conn.answer_peer_query(&other).await?;
             }
         }
     }
@@ -1274,5 +1278,26 @@ mod tests {
                 .is_ok()
         );
         assert!(drain_in_flight_commit(rx_ok).await.is_ok());
+    }
+
+    #[test]
+    fn lazy_chunk_queue_propagates_refill_errors_instead_of_returning_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), DcrNetwork::Simnet, 8 * 1024 * 1024).unwrap());
+        // Header 0 exists, header 1 is missing -> refill must return Err on peek/pop.
+        crate::headers::ensure_genesis_header(&store).unwrap();
+        let mut q = LazyChunkQueue {
+            store,
+            requeued: VecDeque::new(),
+            prefetched: VecDeque::new(),
+            next_load_height: 1,
+            target_height: 2,
+            chunk_size: 1,
+        };
+        let peek_err = q.peek_front_height().unwrap_err();
+        assert!(peek_err.to_string().contains("missing header at height 1"));
+        let pop_err = q.pop_front().unwrap_err();
+        assert!(pop_err.to_string().contains("missing header at height 1"));
     }
 }

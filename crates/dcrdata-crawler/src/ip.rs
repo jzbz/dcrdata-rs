@@ -303,9 +303,13 @@ mod tests {
     fn tor_v3_hostname_encoding_matches_spec() {
         assert!(encode_tor_v3_hostname(&[0u8; 32]).is_none());
         assert!(encode_tor_v3_hostname(&[1u8; 31]).is_none());
-        // BIP-155 / Tor v3 well-known test vector (pubkey = 0x00..0x1f -> 56 chars + ".onion").
+        // BIP-155 / Tor v3 test vector (pubkey = 0x00..0x1f -> 56 base32 chars + ".onion").
         let pk: [u8; 32] = std::array::from_fn(|i| i as u8);
         let host = encode_tor_v3_hostname(&pk).unwrap();
+        assert_eq!(
+            host,
+            "aaaqeayeaudaocajbifqydiob4ibceqtcqkrmfyydenbwha5dyp3kead.onion"
+        );
         assert_eq!(host.len(), 62);
         assert!(host.strip_suffix(".onion").is_some());
         assert!(host.ends_with("d.onion")); // version 0x03 -> low 5 bits = 3 -> 'd'

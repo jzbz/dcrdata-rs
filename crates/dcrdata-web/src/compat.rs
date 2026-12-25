@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use axum::Extension;
 use axum::Json;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
@@ -15,12 +16,30 @@ use dcroxide_chainhash::Hash;
 use dcroxide_txscript::stdaddr::decode_address_v0;
 use dcroxide_txscript::stdscript::{ScriptType, extract_addrs};
 use dcroxide_wire::MsgTx;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+
+use crate::pages::DownloadLimiter;
 
 use crate::state::{
     AppState, RawTxDecodeError, decode_raw_tx_hex, difficulty_from_bits, parse_exact_hash,
 };
+
+#[derive(Serialize)]
+struct InsightUtxo {
+    address: String,
+    txid: String,
+    vout: u32,
+    ts: u32,
+    #[serde(rename = "scriptPubKey")]
+    script_pub_key: String,
+    height: u32,
+    block_hash: String,
+    amount: f64,
+    atoms: u64,
+    satoshis: u64,
+    confirmations: i64,
+}
 
 /// Maximum UTXOs returned by `/insight/api/addr/{address}/utxo`.
 const MAX_INSIGHT_UTXOS: usize = 50_000;
@@ -662,11 +681,12 @@ pub async fn dcrdata_tx(
                     v.insert("txid".into(), json!(op.hash.to_string()));
                     v.insert("vout".into(), json!(op.index));
                     v.insert("tree".into(), json!(op.tree));
+                    let sig_hex = hex::encode(&inp.signature_script);
                     v.insert(
                         "scriptSig".into(),
                         json!({
-                            "asm": hex::encode(&inp.signature_script),
-                            "hex": hex::encode(&inp.signature_script),
+                            "asm": &sig_hex,
+                            "hex": sig_hex,
                         }),
                     );
                 }
@@ -770,6 +790,7 @@ pub async fn insight_addr_info(
 /// `totalReceived`, `totalSent`, and `unconfirmedBalance`.
 pub async fn insight_addr_command(
     State(state): State<AppState>,
+    Extension(dl_limiter): Extension<DownloadLimiter>,
     Path((addr_str, command)): Path<(String, String)>,
 ) -> axum::response::Response {
     let Ok(addr) = decode_address_v0(&addr_str, state.network.params()) else {
@@ -808,6 +829,12 @@ pub async fn insight_addr_command(
         }
         "unconfirmedBalance" => Json(0_i64).into_response(),
         "utxo" => {
+            let Some(_permit) = dl_limiter.try_acquire() else {
+                return json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "too many concurrent UTXO queries",
+                );
+            };
             let store = state.store.clone();
             let canonical_addr_bg = canonical_addr.clone();
             let items = tokio::task::spawn_blocking(move || {
@@ -816,7 +843,7 @@ pub async fn insight_addr_command(
                     return Vec::new();
                 };
 
-                let mut ordered: Vec<(usize, Value)> = Vec::with_capacity(fast_rows.len());
+                let mut ordered: Vec<(usize, InsightUtxo)> = Vec::with_capacity(fast_rows.len());
                 let mut fallback_rows: Vec<(usize, dcrdata_db::ResolvedAddrUtxo)> = Vec::new();
 
                 for (orig_idx, row) in fast_rows.into_iter().enumerate() {
@@ -828,19 +855,19 @@ pub async fn insight_addr_command(
                         };
                         ordered.push((
                             orig_idx,
-                            json!({
-                                "address": canonical_addr_bg,
-                                "txid": row.txid.to_string(),
-                                "vout": row.vout,
-                                "ts": row.block_time,
-                                "scriptPubKey": hex::encode(&pk_script),
-                                "height": row.height,
-                                "block_hash": Hash(row.block_hash).to_string(),
-                                "amount": u64_atoms_to_dcr(row.value_atoms),
-                                "atoms": row.value_atoms,
-                                "satoshis": row.value_atoms,
-                                "confirmations": confirmations,
-                            }),
+                            InsightUtxo {
+                                address: canonical_addr_bg.clone(),
+                                txid: row.txid.to_string(),
+                                vout: row.vout,
+                                ts: row.block_time,
+                                script_pub_key: hex::encode(&pk_script),
+                                height: row.height,
+                                block_hash: Hash(row.block_hash).to_string(),
+                                amount: u64_atoms_to_dcr(row.value_atoms),
+                                atoms: row.value_atoms,
+                                satoshis: row.value_atoms,
+                                confirmations,
+                            },
                         ));
                     } else {
                         fallback_rows.push((orig_idx, row));
@@ -897,26 +924,29 @@ pub async fn insight_addr_command(
                             }
                             ordered.push((
                                 orig_idx,
-                                json!({
-                                    "address": canonical_addr_bg,
-                                    "txid": row.txid.to_string(),
-                                    "vout": row.vout,
-                                    "ts": row.block_time,
-                                    "scriptPubKey": hex::encode(&tx_out.pk_script),
-                                    "height": row.height,
-                                    "block_hash": Hash(row.block_hash).to_string(),
-                                    "amount": u64_atoms_to_dcr(row.value_atoms),
-                                    "atoms": row.value_atoms,
-                                    "satoshis": row.value_atoms,
-                                    "confirmations": confirmations,
-                                }),
+                                InsightUtxo {
+                                    address: canonical_addr_bg.clone(),
+                                    txid: row.txid.to_string(),
+                                    vout: row.vout,
+                                    ts: row.block_time,
+                                    script_pub_key: hex::encode(&tx_out.pk_script),
+                                    height: row.height,
+                                    block_hash: Hash(row.block_hash).to_string(),
+                                    amount: u64_atoms_to_dcr(row.value_atoms),
+                                    atoms: row.value_atoms,
+                                    satoshis: row.value_atoms,
+                                    confirmations,
+                                },
                             ));
                         }
                     }
                 }
 
                 ordered.sort_unstable_by_key(|(idx, _)| *idx);
-                ordered.into_iter().map(|(_, v)| v).collect::<Vec<Value>>()
+                ordered
+                    .into_iter()
+                    .map(|(_, v)| v)
+                    .collect::<Vec<InsightUtxo>>()
             })
             .await
             .unwrap_or_default();
@@ -1143,11 +1173,12 @@ pub async fn insight_tx(
                     v.insert("txid".into(), json!(op.hash.to_string()));
                     v.insert("vout".into(), json!(op.index));
                     v.insert("tree".into(), json!(op.tree));
+                    let sig_hex = hex::encode(&inp.signature_script);
                     v.insert(
                         "scriptSig".into(),
                         json!({
-                            "hex": hex::encode(&inp.signature_script),
-                            "asm": hex::encode(&inp.signature_script),
+                            "hex": &sig_hex,
+                            "asm": sig_hex,
                         }),
                     );
                     let (addr_opt, val_atoms) = resolved_prevouts
@@ -1304,29 +1335,29 @@ pub async fn insight_tx_send(
         Ok(_) => return json_error(StatusCode::BAD_REQUEST, "empty rawtx"),
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
     };
-    let (tx, _) = match decode_raw_tx_hex(&raw_hex, true) {
-        Ok(pair) => pair,
-        Err(RawTxDecodeError::TooLarge) => {
-            return json_error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "transaction exceeds 4 MiB safety limit",
-            );
-        }
-        Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
-    };
     let store_bg = Arc::clone(&state.store);
     let mempool_bg = Arc::clone(&state.mempool);
-    let tx_bg = tx.clone();
-    let accept_res =
-        tokio::task::spawn_blocking(move || mempool_bg.accept_broadcast_tx(tx_bg, &store_bg)).await;
-    let entry = match accept_res {
+    let res = tokio::task::spawn_blocking(move || {
+        let (tx, _) = decode_raw_tx_hex(&raw_hex, true).map_err(|e| match e {
+            RawTxDecodeError::TooLarge => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "transaction exceeds 4 MiB safety limit".to_string(),
+            ),
+            other => (StatusCode::BAD_REQUEST, other.to_string()),
+        })?;
+        mempool_bg
+            .accept_broadcast_tx(tx, &store_bg)
+            .map_err(|reason| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("transaction rejected: {reason}"),
+                )
+            })
+    })
+    .await;
+    let entry = match res {
         Ok(Ok(entry)) => entry,
-        Ok(Err(reason)) => {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                format!("transaction rejected: {reason}"),
-            );
-        }
+        Ok(Err((code, msg))) => return json_error(code, msg),
         Err(_) => {
             return json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1337,7 +1368,7 @@ pub async fn insight_tx_send(
     let _ = state
         .events_tx
         .send(dcrdata_sync::LiveEvent::MempoolTx(entry.summary()));
-    let txid = state.broadcaster.queue_broadcast(tx);
+    let txid = state.broadcaster.queue_broadcast(entry.tx.clone());
     Json(json!({ "txid": txid.to_string() })).into_response()
 }
 

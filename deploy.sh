@@ -131,6 +131,15 @@ default_cache_mb_for_mem_kb() {
   printf '%d\n' "$target_mb"
 }
 
+reconcile_saved_cache_mb() {
+  if [[ $CACHE_MB_SET -eq 0 && -n "${SAVED_CACHE_MB}" ]]; then
+    if [[ "${SAVED_CACHE_MB_SET}" == "1" ]] || [[ -z "${SAVED_CACHE_MB_SET}" && "${SAVED_CACHE_MB}" != "1024" ]]; then
+      CACHE_MB="$SAVED_CACHE_MB"
+      CACHE_MB_EXPLICIT=1
+    fi
+  fi
+}
+
 validate_option_syntax() {
   local val
   for val in "$DOMAIN" "$REPO_URL" "$BRANCH" "$NETWORK" "$LISTEN" "$DATA_DIR" "$CACHE_MB" "$EXTRA_ARGS"; do
@@ -140,6 +149,12 @@ validate_option_syntax() {
   done
   if [[ -n "$DOMAIN" && ! "$DOMAIN" =~ ^[A-Za-z0-9.-]+$ ]]; then
     die "invalid domain name: ${DOMAIN}"
+  fi
+  if [[ ! "$REPO_URL" =~ ^https://[^[:space:]]+$ ]]; then
+    die "invalid --repo '${REPO_URL}' (expected an https:// URL without whitespace)"
+  fi
+  if [[ -z "$BRANCH" || "$BRANCH" == -* || "$BRANCH" == *..* || ! "$BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+    die "invalid --branch '${BRANCH}'"
   fi
   case "$NETWORK" in
     main|test|sim|reg) ;;
@@ -268,12 +283,7 @@ if [[ -f "$STATE_FILE" ]]; then
   [[ $NETWORK_SET -eq 0 && -n "${SAVED_NETWORK}" ]] && NETWORK="$SAVED_NETWORK"
   [[ $LISTEN_SET -eq 0 && -n "${SAVED_LISTEN}" ]] && LISTEN="$SAVED_LISTEN"
   [[ $DATA_DIR_SET -eq 0 && -n "${SAVED_DATA_DIR}" ]] && DATA_DIR="$SAVED_DATA_DIR"
-  if [[ $CACHE_MB_SET -eq 0 && -n "${SAVED_CACHE_MB}" ]]; then
-    if [[ "${SAVED_CACHE_MB_SET}" == "1" ]] || [[ -z "${SAVED_CACHE_MB_SET}" && "${SAVED_CACHE_MB}" != "1024" ]]; then
-      CACHE_MB="$SAVED_CACHE_MB"
-      CACHE_MB_EXPLICIT=1
-    fi
-  fi
+  reconcile_saved_cache_mb
   [[ $EXTRA_ARGS_SET -eq 0 && -n "${SAVED_EXTRA_ARGS}" ]] && EXTRA_ARGS="$SAVED_EXTRA_ARGS"
 fi
 
@@ -364,13 +374,13 @@ ok "Rust ready ($(${CARGO_HOME}/bin/rustc --version))"
 
 log "Syncing source repository (${REPO_URL} @ ${BRANCH})"
 if [[ -d "${SRC_DIR}/.git" ]]; then
-  git -C "$SRC_DIR" remote set-url origin "$REPO_URL"
-  git -C "$SRC_DIR" fetch --depth 1 origin "$BRANCH"
+  git -C "$SRC_DIR" remote set-url origin -- "$REPO_URL"
+  git -C "$SRC_DIR" fetch --depth 1 origin -- "$BRANCH"
   git -C "$SRC_DIR" checkout -B "$BRANCH" FETCH_HEAD
   git -C "$SRC_DIR" reset --hard FETCH_HEAD
 else
   rm -rf "$SRC_DIR"
-  git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$SRC_DIR"
+  git clone --depth 1 --branch "$BRANCH" -- "$REPO_URL" "$SRC_DIR"
 fi
 REV="$(git -C "$SRC_DIR" rev-parse --short HEAD)"
 ok "source at ${REV}"

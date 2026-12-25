@@ -289,11 +289,10 @@ pub async fn dashboard(State(state): State<AppState>) -> Response {
         }
     }
 
-    let mp = state.mempool.snapshot();
+    let mp = state.mempool.snapshot_top(8);
     let mempool_txs: Vec<MempoolRow> = mp
         .txs
         .iter()
-        .take(8)
         .map(|t| MempoolRow {
             txid_short: short_hash(&t.txid),
             txid: t.txid.clone(),
@@ -794,14 +793,10 @@ pub async fn tx_detail(State(state): State<AppState>, Path(txid_str): Path<Strin
             Vec::new()
         };
         let mixed_flags: Vec<bool> = if loaded_tx.0 {
-            (0..loaded_tx.11.tx_out.len())
-                .map(|vout| {
-                    state_bg
-                        .store
-                        .is_mixed_utxo(&txid, vout as u32)
-                        .unwrap_or(false)
-                })
-                .collect()
+            state_bg
+                .store
+                .get_mixed_outputs(&txid, loaded_tx.11.tx_out.len() as u32)
+                .unwrap_or_else(|_| vec![false; loaded_tx.11.tx_out.len()])
         } else {
             vec![false; loaded_tx.11.tx_out.len()]
         };
@@ -1102,6 +1097,10 @@ impl DownloadLimiter {
             permits: Arc::new(Semaphore::new(max_concurrent.max(1))),
         }
     }
+
+    pub(crate) fn try_acquire(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.permits).try_acquire_owned().ok()
+    }
 }
 
 pub async fn address_csv(
@@ -1292,10 +1291,16 @@ enum PrivacyChartFmt {
 
 #[allow(clippy::cast_precision_loss)]
 pub async fn privacy_page(State(state): State<AppState>) -> Response {
-    let summary = state.store.chain_summary().unwrap_or_default();
-    let mix = state.store.mixing_summary().unwrap_or_default();
-    let daily = state.store.list_daily_mix_stats().unwrap_or_default();
-    let recent_raw = state.store.list_mix_events(50).unwrap_or_default();
+    let store = Arc::clone(&state.store);
+    let (summary, mix, daily, recent_raw) = tokio::task::spawn_blocking(move || {
+        let summary = store.chain_summary().unwrap_or_default();
+        let mix = store.mixing_summary().unwrap_or_default();
+        let daily = store.list_daily_mix_stats_arc().unwrap_or_default();
+        let recent_raw = store.list_mix_events(50).unwrap_or_default();
+        (summary, mix, daily, recent_raw)
+    })
+    .await
+    .unwrap_or_default();
 
     let mix_pct = mix.mixed_percent(summary.total_issued_atoms);
     let ticket_pool_pct =
@@ -1741,7 +1746,14 @@ struct ChartsTemplate {
 
 #[allow(clippy::cast_precision_loss)]
 pub async fn charts_page(State(state): State<AppState>) -> Response {
-    let daily = state.store.list_daily_stats().unwrap_or_default();
+    let store = Arc::clone(&state.store);
+    let (daily, daily_mix) = tokio::task::spawn_blocking(move || {
+        let daily = store.list_daily_stats_arc().unwrap_or_default();
+        let daily_mix = store.list_daily_mix_stats_arc().unwrap_or_default();
+        (daily, daily_mix)
+    })
+    .await
+    .unwrap_or_default();
     let day_count = daily.len();
     let mut charts = Vec::new();
 
@@ -1786,7 +1798,6 @@ pub async fn charts_page(State(state): State<AppState>) -> Response {
         }
     }
 
-    let daily_mix = state.store.list_daily_mix_stats().unwrap_or_default();
     if !daily_mix.is_empty() {
         let anon_vals: Vec<f64> = daily_mix
             .iter()
@@ -1848,27 +1859,30 @@ struct ApiDocsTemplate {
 }
 
 pub async fn api_docs_page(State(state): State<AppState>) -> Response {
-    let tip_height = state
-        .store
-        .chain_summary()
-        .ok()
-        .and_then(|s| s.indexed_height);
-    let example_height = tip_height.map_or_else(|| "best".to_string(), |h| h.to_string());
-    let mut example_txid = String::new();
-    let mut example_address = String::new();
-    if let Some(h) = tip_height
-        && let Ok(Some(block)) = state.store.read_block(h)
-        && let Some(tx) = block.transactions.first()
-    {
-        example_txid = tx.tx_hash().to_string();
-        for out in &tx.tx_out {
-            let (_, addr_key) = AddrKey::from_script(out.version, &out.pk_script, state.network);
-            if let Some(addr_str) = addr_key.and_then(|k| k.to_address_string(state.network)) {
-                example_address = addr_str;
-                break;
+    let store = Arc::clone(&state.store);
+    let network = state.network;
+    let (example_height, example_txid, example_address) = tokio::task::spawn_blocking(move || {
+        let tip_height = store.chain_summary().ok().and_then(|s| s.indexed_height);
+        let example_height = tip_height.map_or_else(|| "best".to_string(), |h| h.to_string());
+        let mut example_txid = String::new();
+        let mut example_address = String::new();
+        if let Some(h) = tip_height
+            && let Ok(Some(block)) = store.read_block_arc(h)
+            && let Some(tx) = block.transactions.first()
+        {
+            example_txid = tx.tx_hash().to_string();
+            for out in &tx.tx_out {
+                let (_, addr_key) = AddrKey::from_script(out.version, &out.pk_script, network);
+                if let Some(addr_str) = addr_key.and_then(|k| k.to_address_string(network)) {
+                    example_address = addr_str;
+                    break;
+                }
             }
         }
-    }
+        (example_height, example_txid, example_address)
+    })
+    .await
+    .unwrap_or_else(|_| ("best".to_string(), String::new(), String::new()));
 
     render_html(&ApiDocsTemplate {
         chrome: state.chrome("API", "api"),

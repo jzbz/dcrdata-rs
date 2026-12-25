@@ -684,7 +684,9 @@ async fn run_live_peer_worker(
                                     }
                                 }
                                 Message::Headers(h) if !h.headers.is_empty() => {
-                                    if let Some(last) = h.headers.last() {
+                                    if work_budget.take_inv(1)
+                                        && let Some(last) = h.headers.last()
+                                    {
                                         let tip_hash = last.block_hash();
                                         let store_bg = Arc::clone(&store);
                                         let is_unknown = tokio::task::spawn_blocking(move || {
@@ -734,22 +736,24 @@ async fn run_live_peer_worker(
                                             if served_txs.len() > MAX_GETDATA_TX_REPLIES_PER_MSG {
                                                 break;
                                             }
-                                            // Record before sending so local API callers immediately see the
-                                            // relayed tx even in single-peer deployments where the peer will
-                                            // not echo an `inv` back to its sender.
-                                            let mempool_bg = Arc::clone(&mempool);
-                                            let store_bg = Arc::clone(&store);
-                                            let events_bg = events_tx.clone();
-                                            let tx_clone = tx.clone();
-                                            let _ = tokio::task::spawn_blocking(move || {
-                                                record_mempool_tx(
-                                                    &mempool_bg,
-                                                    &store_bg,
-                                                    &events_bg,
-                                                    tx_clone,
-                                                );
-                                            })
-                                            .await;
+                                            // Record before sending if not already present so local
+                                            // API callers immediately see the relayed tx even in
+                                            // single-peer deployments where the peer won't echo inv.
+                                            if !mempool.contains(&item.hash) {
+                                                let mempool_bg = Arc::clone(&mempool);
+                                                let store_bg = Arc::clone(&store);
+                                                let events_bg = events_tx.clone();
+                                                let tx_clone = tx.clone();
+                                                let _ = tokio::task::spawn_blocking(move || {
+                                                    record_mempool_tx(
+                                                        &mempool_bg,
+                                                        &store_bg,
+                                                        &events_bg,
+                                                        tx_clone,
+                                                    );
+                                                })
+                                                .await;
+                                            }
                                             if peer.send(&Message::Tx(tx)).await.is_err() {
                                                 send_err = true;
                                                 break;

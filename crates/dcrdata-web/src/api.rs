@@ -2,10 +2,10 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -23,7 +23,7 @@ use dcroxide_txscript::stdaddr::{
 use dcroxide_wire::write_var_int;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 
 use crate::state::{
     AppState, RawTxDecodeError, decode_raw_tx_hex, difficulty_from_bits, fmt_dcr, parse_exact_hash,
@@ -98,10 +98,17 @@ pub async fn api_index(State(state): State<AppState>) -> Response {
 
 /// `GET /api/v1/status` — returns chain, staking, treasury, mempool, and network-map health summary.
 pub async fn api_status(State(state): State<AppState>) -> Response {
-    let summary = state.store.chain_summary().unwrap_or_default();
-    let mix = state.store.mixing_summary().unwrap_or_default();
+    let store = Arc::clone(&state.store);
+    let (summary, mix) = tokio::task::spawn_blocking(move || {
+        (
+            store.chain_summary().unwrap_or_default(),
+            store.mixing_summary().unwrap_or_default(),
+        )
+    })
+    .await
+    .unwrap_or_default();
     let sync = state.sync_status.load();
-    let mp = state.mempool.snapshot();
+    let (mempool_txs, mempool_bytes) = state.mempool.counts();
     let net = state.crawler_snap.load();
 
     let code = if summary.indexed_height.is_some() || net.summary.total_reachable > 0 {
@@ -139,8 +146,8 @@ pub async fn api_status(State(state): State<AppState>) -> Response {
             "total_revocations": summary.total_revocations,
             "treasury_balance_atoms": summary.treasury_balance_atoms,
             "treasury_balance_dcr": fmt_dcr(summary.treasury_balance_atoms),
-            "mempool_txs": mp.tx_count,
-            "mempool_bytes": mp.total_bytes,
+            "mempool_txs": mempool_txs,
+            "mempool_bytes": mempool_bytes,
             "reachable_nodes": net.summary.total_reachable,
             "discovered_nodes": net.summary.total_discovered,
         })),
@@ -401,16 +408,19 @@ pub async fn api_address(State(state): State<AppState>, Path(addr_str): Path<Str
             .into_response();
     };
     let key = AddrKey::from_address(&addr);
-    let totals = state
-        .store
-        .get_addr_summary(&key)
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    let utxos: Vec<_> = state
-        .store
-        .list_addr_utxos(&key, 200)
-        .unwrap_or_default()
+    let store = Arc::clone(&state.store);
+    let (totals, raw_utxos) = tokio::task::spawn_blocking(move || {
+        let totals = store
+            .get_addr_summary(&key)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let utxos = store.list_addr_utxos(&key, 200).unwrap_or_default();
+        (totals, utxos)
+    })
+    .await
+    .unwrap_or_default();
+    let utxos: Vec<_> = raw_utxos
         .into_iter()
         .map(|(txid, vout, val)| {
             json!({
@@ -467,12 +477,17 @@ pub async fn api_staking(State(state): State<AppState>) -> Response {
 /// `GET /api/v1/privacy`
 #[allow(clippy::cast_precision_loss)]
 pub async fn api_privacy(State(state): State<AppState>) -> Response {
-    let summary = state.store.chain_summary().unwrap_or_default();
-    let mix = state.store.mixing_summary().unwrap_or_default();
-    let recent_events: Vec<_> = state
-        .store
-        .list_mix_events(100)
-        .unwrap_or_default()
+    let store = Arc::clone(&state.store);
+    let (summary, mix, recent_raw, daily_raw) = tokio::task::spawn_blocking(move || {
+        let summary = store.chain_summary().unwrap_or_default();
+        let mix = store.mixing_summary().unwrap_or_default();
+        let recent = store.list_mix_events(100).unwrap_or_default();
+        let daily = store.list_daily_mix_stats_arc().unwrap_or_default();
+        (summary, mix, recent, daily)
+    })
+    .await
+    .unwrap_or_default();
+    let recent_events: Vec<_> = recent_raw
         .into_iter()
         .map(|ev| {
             json!({
@@ -494,11 +509,8 @@ pub async fn api_privacy(State(state): State<AppState>) -> Response {
             })
         })
         .collect();
-    let daily: Vec<_> = state
-        .store
-        .list_daily_mix_stats()
-        .unwrap_or_default()
-        .into_iter()
+    let daily: Vec<_> = daily_raw
+        .iter()
         .map(|(day, d)| {
             json!({
                 "day": day,
@@ -631,8 +643,12 @@ pub async fn api_map_nodes(State(state): State<AppState>) -> Response {
 
 /// `GET /api/v1/charts`
 pub async fn api_charts(State(state): State<AppState>) -> Response {
-    let daily = state.store.list_daily_stats().unwrap_or_default();
-    Json(daily).into_response()
+    let store = Arc::clone(&state.store);
+    let daily =
+        tokio::task::spawn_blocking(move || store.list_daily_stats_arc().unwrap_or_default())
+            .await
+            .unwrap_or_default();
+    json_ref(&*daily)
 }
 
 // ── Protocol Tools APIs ──────────────────────────────────────────────────────
@@ -647,67 +663,74 @@ pub async fn api_tool_decode(
     State(state): State<AppState>,
     Json(body): Json<HexPayload>,
 ) -> Response {
-    let (tx, bytes) = match decode_raw_tx_hex(&body.hex, false) {
-        Ok(pair) => pair,
-        Err(RawTxDecodeError::TooLarge) => {
-            return (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                Json(json!({ "error": "transaction exceeds 4 MiB safety limit" })),
-            )
-                .into_response();
-        }
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": e.to_string() })),
-            )
-                .into_response();
-        }
+    let network = state.network;
+    let Ok(res) = tokio::task::spawn_blocking(move || {
+        let (tx, bytes) = decode_raw_tx_hex(&body.hex, false)?;
+        let kind = classify_standalone_tx(&tx);
+        let outputs: Vec<_> = tx
+            .tx_out
+            .iter()
+            .enumerate()
+            .map(|(i, o)| {
+                let (script_kind, addr_key) =
+                    AddrKey::from_script(o.version, &o.pk_script, network);
+                let address = addr_key.and_then(|k| k.to_address_string(network));
+                let atoms = o.value.max(0) as u64;
+                json!({
+                    "vout": i,
+                    "value_atoms": atoms,
+                    "value_dcr": fmt_dcr(atoms),
+                    "script_version": o.version,
+                    "script_kind": script_kind.label(),
+                    "address": address,
+                    "script_hex": hex::encode(&o.pk_script),
+                })
+            })
+            .collect();
+
+        let vote_meta = (kind == TxKind::Vote).then(|| {
+            json!({
+                "vote_version": dcroxide_stake::ssgen_version(&tx),
+                "vote_bits": dcroxide_stake::ssgen_vote_bits(&tx),
+            })
+        });
+
+        Ok::<_, RawTxDecodeError>(json!({
+            "txid": tx.tx_hash().to_string(),
+            "version": tx.version,
+            "ser_type": format!("{:?}", tx.ser_type),
+            "tx_kind": kind.api_name(),
+            "tx_kind_label": kind.label(),
+            "lock_time": tx.lock_time,
+            "expiry": tx.expiry,
+            "size": bytes.len(),
+            "vin_count": tx.tx_in.len(),
+            "outputs": outputs,
+            "vote": vote_meta,
+        }))
+    })
+    .await
+    else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "transaction decode failed" })),
+        )
+            .into_response();
     };
 
-    let kind = classify_standalone_tx(&tx);
-    let outputs: Vec<_> = tx
-        .tx_out
-        .iter()
-        .enumerate()
-        .map(|(i, o)| {
-            let (script_kind, addr_key) =
-                AddrKey::from_script(o.version, &o.pk_script, state.network);
-            let address = addr_key.and_then(|k| k.to_address_string(state.network));
-            let atoms = o.value.max(0) as u64;
-            json!({
-                "vout": i,
-                "value_atoms": atoms,
-                "value_dcr": fmt_dcr(atoms),
-                "script_version": o.version,
-                "script_kind": script_kind.label(),
-                "address": address,
-                "script_hex": hex::encode(&o.pk_script),
-            })
-        })
-        .collect();
-
-    let vote_meta = (kind == TxKind::Vote).then(|| {
-        json!({
-            "vote_version": dcroxide_stake::ssgen_version(&tx),
-            "vote_bits": dcroxide_stake::ssgen_vote_bits(&tx),
-        })
-    });
-
-    Json(json!({
-        "txid": tx.tx_hash().to_string(),
-        "version": tx.version,
-        "ser_type": format!("{:?}", tx.ser_type),
-        "tx_kind": kind.api_name(),
-        "tx_kind_label": kind.label(),
-        "lock_time": tx.lock_time,
-        "expiry": tx.expiry,
-        "size": bytes.len(),
-        "vin_count": tx.tx_in.len(),
-        "outputs": outputs,
-        "vote": vote_meta,
-    }))
-    .into_response()
+    match res {
+        Ok(payload) => Json(payload).into_response(),
+        Err(RawTxDecodeError::TooLarge) => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({ "error": "transaction exceeds 4 MiB safety limit" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 /// `POST /api/v1/tools/broadcast` — decodes and queues a signed raw Decred tx for P2P relay.
@@ -715,37 +738,31 @@ pub async fn api_tool_broadcast(
     State(state): State<AppState>,
     Json(body): Json<HexPayload>,
 ) -> Response {
-    let (tx, _) = match decode_raw_tx_hex(&body.hex, true) {
-        Ok(pair) => pair,
-        Err(RawTxDecodeError::TooLarge) => {
-            return (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                Json(json!({ "error": "transaction exceeds 4 MiB safety limit" })),
-            )
-                .into_response();
-        }
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": e.to_string() })),
-            )
-                .into_response();
-        }
-    };
     let store_bg = Arc::clone(&state.store);
     let mempool_bg = Arc::clone(&state.mempool);
-    let tx_bg = tx.clone();
-    let accept_res =
-        tokio::task::spawn_blocking(move || mempool_bg.accept_broadcast_tx(tx_bg, &store_bg)).await;
-    let entry = match accept_res {
+    let res = tokio::task::spawn_blocking(move || {
+        let (tx, _) = decode_raw_tx_hex(&body.hex, true).map_err(|e| match e {
+            RawTxDecodeError::TooLarge => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "transaction exceeds 4 MiB safety limit".to_string(),
+            ),
+            other => (StatusCode::BAD_REQUEST, other.to_string()),
+        })?;
+        let entry = mempool_bg
+            .accept_broadcast_tx(tx, &store_bg)
+            .map_err(|reason| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("transaction rejected: {reason}"),
+                )
+            })?;
+        Ok::<_, (StatusCode, String)>(entry)
+    })
+    .await;
+
+    let entry = match res {
         Ok(Ok(entry)) => entry,
-        Ok(Err(reason)) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": format!("transaction rejected: {reason}") })),
-            )
-                .into_response();
-        }
+        Ok(Err((code, msg))) => return (code, Json(json!({ "error": msg }))).into_response(),
         Err(_) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -757,7 +774,7 @@ pub async fn api_tool_broadcast(
     let _ = state
         .events_tx
         .send(dcrdata_sync::LiveEvent::MempoolTx(entry.summary()));
-    let txid = state.broadcaster.queue_broadcast(tx);
+    let txid = state.broadcaster.queue_broadcast(entry.tx.clone());
     Json(json!({
         "status": "announced",
         "txid": txid.to_string(),
@@ -777,72 +794,84 @@ pub async fn api_tool_verify_message(
     State(state): State<AppState>,
     Json(body): Json<VerifyMessagePayload>,
 ) -> Response {
-    let Ok(addr) = decode_address_v0(body.address.trim(), state.network.params()) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "invalid Decred address" })),
-        )
-            .into_response();
-    };
-    let Ok(sig_bytes) = base64::engine::general_purpose::STANDARD.decode(body.signature.trim())
-    else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "invalid base64 signature" })),
-        )
-            .into_response();
-    };
-    if sig_bytes.len() != 65 {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "signature must decode to 65 bytes" })),
-        )
-            .into_response();
-    }
-
-    let mut preimage = Vec::with_capacity(SIGNED_MESSAGE_MAGIC.len() + body.message.len() + 16);
-    write_var_int(&mut preimage, SIGNED_MESSAGE_MAGIC.len() as u64);
-    preimage.extend_from_slice(SIGNED_MESSAGE_MAGIC.as_bytes());
-    write_var_int(&mut preimage, body.message.len() as u64);
-    preimage.extend_from_slice(body.message.as_bytes());
-    let digest = hash_b(&preimage);
-
-    let (pub_key, was_compressed) = match ecdsa::recover_compact(&sig_bytes, &digest) {
-        Ok(res) => res,
-        Err(e) => {
+    let network = state.network;
+    let Ok(resp) = tokio::task::spawn_blocking(move || {
+        let Ok(addr) = decode_address_v0(body.address.trim(), network.params()) else {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(
-                    json!({ "valid": false, "error": format!("signature recovery failed: {e:?}") }),
-                ),
+                Json(json!({ "error": "invalid Decred address" })),
+            )
+                .into_response();
+        };
+        let Ok(sig_bytes) = base64::engine::general_purpose::STANDARD.decode(body.signature.trim())
+        else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "invalid base64 signature" })),
+            )
+                .into_response();
+        };
+        if sig_bytes.len() != 65 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "signature must decode to 65 bytes" })),
             )
                 .into_response();
         }
-    };
 
-    let pk_hash = if was_compressed {
-        hash160(&pub_key.serialize_compressed())
-    } else {
-        hash160(&pub_key.serialize_uncompressed())
-    };
-    let Ok(recovered) =
-        new_address_pub_key_hash_ecdsa_secp256k1_v0(&pk_hash, state.network.params())
+        let mut preimage = Vec::with_capacity(SIGNED_MESSAGE_MAGIC.len() + body.message.len() + 16);
+        write_var_int(&mut preimage, SIGNED_MESSAGE_MAGIC.len() as u64);
+        preimage.extend_from_slice(SIGNED_MESSAGE_MAGIC.as_bytes());
+        write_var_int(&mut preimage, body.message.len() as u64);
+        preimage.extend_from_slice(body.message.as_bytes());
+        let digest = hash_b(&preimage);
+
+        let (pub_key, was_compressed) = match ecdsa::recover_compact(&sig_bytes, &digest) {
+            Ok(res) => res,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "valid": false,
+                        "error": format!("signature recovery failed: {e:?}"),
+                    })),
+                )
+                    .into_response();
+            }
+        };
+
+        let pk_hash = if was_compressed {
+            hash160(&pub_key.serialize_compressed())
+        } else {
+            hash160(&pub_key.serialize_uncompressed())
+        };
+        let Ok(recovered) = new_address_pub_key_hash_ecdsa_secp256k1_v0(&pk_hash, network.params())
+        else {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "valid": false, "error": "failed encoding recovered address" })),
+            )
+                .into_response();
+        };
+
+        let expected = addr.encode();
+        let recovered_str = recovered.encode();
+        Json(json!({
+            "valid": recovered_str == expected,
+            "address": expected,
+            "recovered_address": recovered_str,
+        }))
+        .into_response()
+    })
+    .await
     else {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "valid": false, "error": "failed encoding recovered address" })),
+            Json(json!({ "valid": false, "error": "message verification failed" })),
         )
             .into_response();
     };
-
-    let expected = addr.encode();
-    let recovered_str = recovered.encode();
-    Json(json!({
-        "valid": recovered_str == expected,
-        "address": expected,
-        "recovered_address": recovered_str,
-    }))
-    .into_response()
+    resp
 }
 
 // ── WebSocket (/ws) ──────────────────────────────────────────────────────────
@@ -851,6 +880,10 @@ pub async fn api_tool_verify_message(
 const DEFAULT_WS_PING_INTERVAL: Duration = Duration::from_secs(30);
 /// Default per-IP concurrent `/ws` connection cap (IPv6 normalized to `/64`).
 const DEFAULT_WS_MAX_PER_IP: usize = 16;
+/// Default global concurrent `/ws/p2p` relay cap.
+const DEFAULT_P2P_WS_MAX_CONNECTIONS: usize = 128;
+/// Default per-IP concurrent `/ws/p2p` relay cap (IPv6 normalized to `/64`).
+const DEFAULT_P2P_WS_MAX_PER_IP: usize = 4;
 
 pub(crate) struct WsIpPermit {
     ip: IpAddr,
@@ -870,30 +903,41 @@ impl Drop for WsIpPermit {
     }
 }
 
-/// Bounds concurrent active `/ws` WebSocket connections (globally and per normalized IP)
-/// and per-frame write/keepalive timeouts.
+/// Bounds concurrent active `/ws` and `/ws/p2p` WebSocket connections (with separate
+/// budgets for lightweight `/ws` JSON listeners vs outbound-TCP `/ws/p2p` relays),
+/// per-frame write/keepalive timeouts, and a shared pre-serialized `/ws` event fan-out bus.
 #[derive(Clone)]
 pub struct WsLimiter {
     permits: Arc<Semaphore>,
     per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
     max_per_ip: usize,
+    p2p_permits: Arc<Semaphore>,
+    p2p_per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    max_p2p_per_ip: usize,
     trust_proxy: bool,
     send_timeout: Duration,
     ping_interval: Duration,
     p2p_idle_timeout: Duration,
+    ws_json_tx: Arc<OnceLock<broadcast::Sender<Utf8Bytes>>>,
 }
 
 impl WsLimiter {
-    /// Creates a new [`WsLimiter`] allowing up to `max_connections` simultaneous sockets.
+    /// Creates a new [`WsLimiter`] allowing up to `max_connections` simultaneous `/ws` sockets.
     pub fn new(max_connections: usize, send_timeout: Duration) -> Self {
         Self {
             permits: Arc::new(Semaphore::new(max_connections.max(1))),
             per_ip: Arc::new(Mutex::new(HashMap::new())),
             max_per_ip: DEFAULT_WS_MAX_PER_IP,
+            p2p_permits: Arc::new(Semaphore::new(
+                DEFAULT_P2P_WS_MAX_CONNECTIONS.min(max_connections.max(1)),
+            )),
+            p2p_per_ip: Arc::new(Mutex::new(HashMap::new())),
+            max_p2p_per_ip: DEFAULT_P2P_WS_MAX_PER_IP,
             trust_proxy: false,
             send_timeout,
             ping_interval: DEFAULT_WS_PING_INTERVAL,
             p2p_idle_timeout: crate::spv::DEFAULT_P2P_WS_IDLE_TIMEOUT,
+            ws_json_tx: Arc::new(OnceLock::new()),
         }
     }
 
@@ -912,10 +956,18 @@ impl WsLimiter {
     /// Sets the maximum concurrent `/ws` connections permitted per normalized IP (`/64` for IPv6).
     pub fn with_max_per_ip(mut self, max_per_ip: usize) -> Self {
         self.max_per_ip = max_per_ip.max(1);
+        self.max_p2p_per_ip = self.max_p2p_per_ip.min(self.max_per_ip);
         self
     }
 
-    /// Sets whether proxy headers (`X-Real-IP` / `X-Forwarded-For`) are trusted for per-IP caps.
+    /// Sets dedicated global and per-IP caps for `/ws/p2p` outbound P2P relay connections.
+    pub fn with_p2p_limits(mut self, max_connections: usize, max_per_ip: usize) -> Self {
+        self.p2p_permits = Arc::new(Semaphore::new(max_connections.max(1)));
+        self.max_p2p_per_ip = max_per_ip.max(1);
+        self
+    }
+
+    /// Sets whether proxy-overwritten `X-Real-IP` headers are trusted for per-IP caps.
     pub fn with_trust_proxy(mut self, trust_proxy: bool) -> Self {
         self.trust_proxy = trust_proxy;
         self
@@ -937,6 +989,57 @@ impl WsLimiter {
 
     pub(crate) fn try_acquire_global(&self) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&self.permits).try_acquire_owned().ok()
+    }
+
+    pub(crate) fn try_acquire_p2p_ip(&self, ip: IpAddr) -> Option<WsIpPermit> {
+        let key = crate::ratelimit::normalize_ip(ip);
+        let mut map = self.p2p_per_ip.lock().ok()?;
+        let count = map.entry(key).or_insert(0);
+        if *count >= self.max_p2p_per_ip {
+            return None;
+        }
+        *count += 1;
+        Some(WsIpPermit {
+            ip: key,
+            per_ip: Arc::clone(&self.p2p_per_ip),
+        })
+    }
+
+    pub(crate) fn try_acquire_p2p_global(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.p2p_permits).try_acquire_owned().ok()
+    }
+
+    pub(crate) fn subscribe_ws_json(&self, state: &AppState) -> broadcast::Receiver<Utf8Bytes> {
+        let tx = self.ws_json_tx.get_or_init(|| {
+            let (json_tx, _) = broadcast::channel::<Utf8Bytes>(256);
+            let mut raw_rx = state.events_tx.subscribe();
+            let mut shutdown = state.shutdown.clone();
+            let fanout_tx = json_tx.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        res = shutdown.changed() => {
+                            if res.is_err() || *shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        ev = raw_rx.recv() => {
+                            match ev {
+                                Ok(event) => {
+                                    if let Ok(text) = serde_json::to_string(&event) {
+                                        let _ = fanout_tx.send(Utf8Bytes::from(text));
+                                    }
+                                }
+                                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                                Err(broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                    }
+                }
+            });
+            json_tx
+        });
+        tx.subscribe()
     }
 
     pub(crate) const fn trust_proxy(&self) -> bool {
@@ -982,7 +1085,7 @@ pub async fn ws_handler(
         )
             .into_response();
     };
-    let Ok(permit) = Arc::clone(&ws_limiter.permits).try_acquire_owned() else {
+    let Some(permit) = ws_limiter.try_acquire_global() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             "too many active WebSocket connections",
@@ -991,12 +1094,14 @@ pub async fn ws_handler(
     };
     let send_timeout = ws_limiter.send_timeout;
     let ping_interval = ws_limiter.ping_interval;
+    let rx = ws_limiter.subscribe_ws_json(&state);
     ws.max_frame_size(MAX_WS_CLIENT_PAYLOAD_BYTES)
         .max_message_size(MAX_WS_CLIENT_PAYLOAD_BYTES)
         .on_upgrade(move |socket| {
             handle_ws(
                 socket,
                 state,
+                rx,
                 permit,
                 ip_permit,
                 send_timeout,
@@ -1015,12 +1120,12 @@ async fn send_ws_timed(socket: &mut WebSocket, msg: Message, timeout: Duration) 
 async fn handle_ws(
     mut socket: WebSocket,
     state: AppState,
+    mut rx: broadcast::Receiver<Utf8Bytes>,
     _permit: OwnedSemaphorePermit,
     _ip_permit: WsIpPermit,
     send_timeout: Duration,
     ping_interval: Duration,
 ) {
-    let mut rx = state.events_tx.subscribe();
     let mut shutdown = state.shutdown.clone();
     let sync = state.sync_status.load();
     let hello = json!({
@@ -1091,10 +1196,8 @@ async fn handle_ws(
             }
             ev = rx.recv() => {
                 match ev {
-                    Ok(event) => {
-                        if let Ok(text) = serde_json::to_string(&event)
-                            && !send_ws_timed(&mut socket, Message::Text(text.into()), send_timeout).await
-                        {
+                    Ok(text) => {
+                        if !send_ws_timed(&mut socket, Message::Text(text), send_timeout).await {
                             break;
                         }
                     }

@@ -37,8 +37,18 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
         .with_ping_interval(rate_limit.ws_ping_interval)
         .with_p2p_idle_timeout(rate_limit.p2p_ws_idle_timeout)
         .with_max_per_ip(rate_limit.max_ws_per_ip)
+        .with_p2p_limits(
+            rate_limit
+                .max_p2p_ws_connections
+                .min(rate_limit.max_ws_connections),
+            rate_limit.max_p2p_ws_per_ip.min(rate_limit.max_ws_per_ip),
+        )
         .with_trust_proxy(rate_limit.trust_proxy);
     let dl_limiter = pages::DownloadLimiter::new(rate_limit.max_concurrent_downloads);
+    let spv_relay_state = spv::SpvRelayState::new(
+        rate_limit.max_concurrent_proxies,
+        rate_limit.max_concurrent_spv_headers,
+    );
     Router::new()
         // Static assets embedded at compile time
         .route("/public/{*path}", get(assets::serve_asset))
@@ -91,10 +101,15 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
         // Web-SPV binary endpoints & stateless ecosystem CORS forwarders
         .route("/api/v1/spv/headers.bin", get(spv::spv_headers_bin))
         .route("/api/v1/spv/block/{id}", get(spv::spv_block_bin))
-        .route("/api/v1/dcrtime/{action}", post(spv::dcrtime_proxy))
+        .route(
+            "/api/v1/dcrtime/{action}",
+            post(spv::dcrtime_proxy).layer(DefaultBodyLimit::max(spv::MAX_DCRTIME_REQ_BYTES)),
+        )
         .route(
             "/api/v1/politeia/{*subpath}",
-            get(spv::politeia_proxy).post(spv::politeia_proxy),
+            get(spv::politeia_proxy)
+                .post(spv::politeia_proxy)
+                .layer(DefaultBodyLimit::max(spv::MAX_POLITEIA_REQ_BYTES)),
         )
         // Go decred/dcrdata compatibility API (/api/*)
         .route("/api/block/best/height", get(compat::dcrdata_best_height))
@@ -142,6 +157,7 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
         .route("/ws/p2p", get(spv::ws_p2p_handler))
         .layer(Extension(ws_limiter))
         .layer(Extension(dl_limiter))
+        .layer(Extension(spv_relay_state))
         .with_state(state)
         .layer(middleware::from_fn_with_state(
             limiter,
@@ -152,7 +168,7 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
         .layer(SetResponseHeaderLayer::overriding(
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static(
-                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'",
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'",
             ),
         ))
         .layer(SetResponseHeaderLayer::overriding(
@@ -778,11 +794,16 @@ mod tests {
 
         // Read remaining server frames until EOF or timeout: server must close without replying Pong (0x8a).
         let mut reply = Vec::new();
+        let mut saw_eof_or_err = false;
         loop {
             match tokio::time::timeout(std::time::Duration::from_millis(300), stream.read(&mut buf))
                 .await
             {
-                Ok(Ok(0) | Err(_)) | Err(_) => break,
+                Ok(Ok(0) | Err(_)) => {
+                    saw_eof_or_err = true;
+                    break;
+                }
+                Err(_) => break,
                 Ok(Ok(n)) => reply.extend_from_slice(&buf[..n]),
             }
         }
@@ -793,6 +814,10 @@ mod tests {
             first_opcode,
             Some(0x0a),
             "server buffered oversized 8 KiB frame and answered subsequent Ping with Pong"
+        );
+        assert!(
+            saw_eof_or_err || first_opcode == Some(0x08),
+            "server must close oversized WS connection (EOF or Close opcode 0x08), got reply={reply:02x?}"
         );
     }
 
@@ -1404,6 +1429,7 @@ mod tests {
 
         // 2. `/map/nodes` HTML links must percent-encode `[` and `]` in node hrefs and `&` in filter_q.
         let list_resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/map/nodes?q=%5B2606")
@@ -1425,6 +1451,28 @@ mod tests {
             "map_nodes.html emitted unencoded IPv6 brackets in href"
         );
         assert!(html.contains(r#"href="/map/node/%5B2606%3A4700%3A%3A1%5D%3A9108""#));
+
+        let amp_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/map/nodes?q=foo%26bar")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(amp_resp.status(), StatusCode::OK);
+        let amp_html = String::from_utf8(
+            axum::body::to_bytes(amp_resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            amp_html.contains("q=foo%26bar"),
+            "map_nodes.html filter links must preserve percent-encoded '&' in filter_q"
+        );
     }
 
     #[tokio::test]
@@ -3000,11 +3048,21 @@ mod tests {
                 match s2.read(&mut tmp).await {
                     Ok(0) | Err(_) => return true,
                     Ok(n) => {
-                        if (tmp[0] & 0x0f) == 0x09 {
-                            // Empty masked client Pong frame (FIN|Pong = 0x8a, MASK|0 = 0x80, 4-byte zero mask)
-                            let _ = s2.write_all(&[0x8a, 0x80, 0, 0, 0, 0]).await;
-                        } else if (tmp[0] & 0x0f) == 0x08 || tmp[..n].contains(&0x88) {
-                            return true;
+                        // Parse server WS frames sequentially (unmasked: 2-byte header for len < 126).
+                        let mut pos = 0usize;
+                        while pos + 2 <= n {
+                            let opcode = tmp[pos] & 0x0f;
+                            let plen = (tmp[pos + 1] & 0x7f) as usize;
+                            if opcode == 0x09 {
+                                // Empty masked client Pong frame (FIN|Pong = 0x8a, MASK|0 = 0x80, 4-byte zero mask)
+                                let _ = s2.write_all(&[0x8a, 0x80, 0, 0, 0, 0]).await;
+                            } else if opcode == 0x08 {
+                                return true;
+                            }
+                            if plen >= 126 {
+                                break;
+                            }
+                            pos += 2 + plen;
                         }
                     }
                 }
@@ -3661,6 +3719,75 @@ assert.equal(brandEl.title, 'explorer.testnet.decredcommunity.org');
             "public/js/app.js fitBrandName test failed:\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn csp_omits_unsafe_inline_theme_asset_serves_and_dcrtime_empty_body_returns_400() {
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), DcrNetwork::Simnet, 8 * 1024 * 1024).unwrap());
+        let genesis = &DcrNetwork::Simnet.params().genesis_block;
+        store.connect_blocks_batch(&[(0, genesis)]).unwrap();
+        let app = build_router(test_state(
+            store,
+            DcrNetwork::Simnet,
+            NetworkSnapshot::default(),
+        ));
+
+        let home = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(home.status(), StatusCode::OK);
+        let csp = home
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(
+            csp.contains("script-src 'self';"),
+            "CSP script-src must omit 'unsafe-inline', got: {csp}"
+        );
+        let html = String::from_utf8(
+            axum::body::to_bytes(home.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            html.contains("/public/js/theme.js?v="),
+            "base.html must load external theme.js script"
+        );
+
+        let theme_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/public/js/theme.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(theme_resp.status(), StatusCode::OK);
+
+        let empty_dcrtime = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/dcrtime/timestamp")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            empty_dcrtime.status(),
+            StatusCode::BAD_REQUEST,
+            "empty dcrtime body must return 400 Bad Request, not 413"
         );
     }
 }
