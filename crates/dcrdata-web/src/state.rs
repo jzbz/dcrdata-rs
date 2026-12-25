@@ -12,6 +12,8 @@ use dcroxide_chainhash::Hash;
 use dcroxide_wire::{MsgTx, TxSerializeType};
 use tokio::sync::{broadcast, watch};
 
+use crate::price::{PriceSnapshot, fmt_btc_rate, fmt_usd_price};
+
 /// Maximum accepted raw transaction size in bytes (4 MiB).
 pub const MAX_RAW_TX_BYTES: usize = 4 * 1024 * 1024;
 
@@ -91,6 +93,8 @@ pub struct AppState {
     pub broadcaster: Arc<TxBroadcaster>,
     /// Lock-free network map snapshot.
     pub crawler_snap: Arc<ArcSwap<NetworkSnapshot>>,
+    /// Lock-free DCR/USD and DCR/BTC exchange-rate snapshot (`None` when disabled).
+    pub price: Option<Arc<ArcSwap<PriceSnapshot>>>,
     /// Broadcast channel pushing real-time events to `/ws` subscribers.
     pub events_tx: broadcast::Sender<LiveEvent>,
     /// Process shutdown signal used to close long-lived `/ws` streams promptly.
@@ -130,13 +134,36 @@ pub struct Chrome {
     pub og_image_url: String,
     /// Binary version string.
     pub version: &'static str,
+    /// Formatted DCR/USD price for the sidebar status card (when enabled & available).
+    pub dcr_usd: Option<String>,
+    /// Formatted DCR/BTC rate for the sidebar status card (when enabled & available).
+    pub dcr_btc: Option<String>,
+    /// Whether the displayed sidebar price is stale.
+    pub price_stale: bool,
 }
 
 impl AppState {
+    /// Loads the latest cached [`PriceSnapshot`] if the price feed is enabled and has data.
+    #[must_use]
+    pub fn live_price(&self) -> Option<Arc<PriceSnapshot>> {
+        let snap = self.price.as_ref()?.load_full();
+        snap.has_data().then_some(snap)
+    }
+
     /// Builds [`Chrome`] for the given page title and active nav section.
     pub fn chrome(&self, title: impl Into<String>, active_nav: &'static str) -> Chrome {
         let sync = self.sync_status.load();
         let net = self.crawler_snap.load();
+        let price = self.live_price();
+        let dcr_usd = price
+            .as_deref()
+            .and_then(PriceSnapshot::dcr_usd_price)
+            .map(fmt_usd_price);
+        let dcr_btc = price
+            .as_deref()
+            .and_then(PriceSnapshot::dcr_btc_price)
+            .map(fmt_btc_rate);
+        let price_stale = price.as_deref().is_some_and(PriceSnapshot::is_stale);
         let net_name = match self.network {
             DcrNetwork::Mainnet => "Mainnet",
             DcrNetwork::Testnet3 => "Testnet3",
@@ -161,6 +188,9 @@ impl AppState {
                 crate::assets::asset_url("images/og-card.png")
             ),
             version: env!("APP_BUILD_VERSION"),
+            dcr_usd,
+            dcr_btc,
+            price_stale,
         }
     }
 }

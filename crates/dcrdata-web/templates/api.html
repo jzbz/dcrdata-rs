@@ -35,6 +35,12 @@
         </tr>
         <tr>
           <td class="nowrap"><span class="badge badge-teal">GET</span></td>
+          <td class="mono nowrap"><a class="link" href="/api/v1/price">/api/v1/price</a></td>
+          <td class="api-param">—</td>
+          <td class="api-desc">Cached multi-source DCR/USD and DCR/BTC exchange rates with per-pair source attribution and staleness status.</td>
+        </tr>
+        <tr>
+          <td class="nowrap"><span class="badge badge-teal">GET</span></td>
           <td class="mono nowrap"><a class="link" href="/api/v1/blocks">/api/v1/blocks</a></td>
           <td class="api-param mono">?from=&lt;height&gt;&amp;limit=&lt;1..100&gt;</td>
           <td class="api-desc">Paginated descending block header and subsidy summaries.</td>
@@ -163,7 +169,7 @@
           <td class="nowrap"><span class="badge badge-violet">WS</span></td>
           <td class="mono nowrap">/ws</td>
           <td class="api-param">—</td>
-          <td class="api-desc">Live WebSocket feed emitting <code>hello</code>, <code>new_block</code>, and <code>mempool_tx</code> JSON frames.</td>
+          <td class="api-desc">Live WebSocket feed emitting <code>hello</code>, <code>new_block</code>, <code>mempool_tx</code>, and <code>price</code> JSON frames.</td>
         </tr>
         <tr>
           <td class="nowrap"><span class="badge badge-violet">WS</span></td>
@@ -180,8 +186,8 @@
         <tr>
           <td class="nowrap"><span class="badge badge-teal">GET</span></td>
           <td class="mono nowrap">/api/*</td>
-          <td class="api-param mono">block/*, tx/{txid}</td>
-          <td class="api-desc">Go <code>dcrdata</code> compatibility endpoints (best height/hash, block headers/verbose/tx, transaction details).</td>
+          <td class="api-param mono">block/*, tx/{txid}, exchangerate, exchanges/codes</td>
+          <td class="api-desc">Go <code>dcrdata</code> compatibility endpoints (best height/hash, block headers/verbose/tx, transaction details, and fiat exchange rates).</td>
         </tr>
         <tr>
           <td class="nowrap"><span class="badge badge-teal">GET/POST</span></td>

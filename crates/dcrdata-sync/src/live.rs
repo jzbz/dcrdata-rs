@@ -38,6 +38,19 @@ pub enum LiveEvent {
     },
     /// A new unconfirmed transaction entered the mempool.
     MempoolTx(MempoolSummary),
+    /// Exchange rates were refreshed by the background price oracle.
+    Price {
+        /// Aggregated `DCR/USD` exchange rate.
+        dcr_usd: Option<f64>,
+        /// Aggregated `DCR/BTC` exchange rate.
+        dcr_btc: Option<f64>,
+        /// Reference `BTC/USD` exchange rate.
+        btc_usd: Option<f64>,
+        /// Unix timestamp (seconds) of the last successful update.
+        updated_at: u64,
+        /// `true` if any active pair is serving a cached stale quote.
+        stale: bool,
+    },
 }
 
 const MAX_PENDING_BROADCASTS: usize = 256;

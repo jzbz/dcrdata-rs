@@ -13,7 +13,11 @@ use dcrdata_sync::{
     run_live_peer_pool,
 };
 use dcrdata_web::state::fmt_dcr;
-use dcrdata_web::{AppState, RateLimitConfig, build_router_with_config};
+use dcrdata_web::{
+    AppState, DEFAULT_DCRDEX_URL, DEFAULT_PRICE_POLL_INTERVAL_SECS, MIN_PRICE_POLL_INTERVAL_SECS,
+    PriceConfig, PriceService, PriceSource, RateLimitConfig, build_router_with_config,
+    parse_price_sources,
+};
 use dcroxide_chainhash::Hash;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
@@ -122,6 +126,36 @@ enum Command {
         /// Disable background network map crawling (serve existing `crawler.redb` only).
         #[arg(long, alias = "no-crawler")]
         no_crawl: bool,
+
+        /// Disable background DCR/USD and DCR/BTC price polling (default: enabled on `main` only).
+        #[arg(long, env = "DCRDATA_NO_PRICE", conflicts_with = "price")]
+        no_price: bool,
+
+        /// Explicitly enable background DCR/USD and DCR/BTC price polling on non-mainnet networks.
+        #[arg(long, env = "DCRDATA_PRICE", conflicts_with = "no_price")]
+        price: bool,
+
+        /// Explicit allowlist of exchange/index sources for the background price feed
+        /// (`kraken,binance,mexc,pionex,gate,xt,dcrdex,coinbase,bitstamp`; repeatable or comma-separated).
+        #[arg(
+            long = "price-sources",
+            alias = "price-source",
+            env = "DCRDATA_PRICE_SOURCES",
+            value_delimiter = ','
+        )]
+        price_sources: Vec<String>,
+
+        /// Interval in seconds between background price refreshes (minimum 15).
+        #[arg(
+            long,
+            env = "DCRDATA_PRICE_INTERVAL_SECS",
+            default_value_t = DEFAULT_PRICE_POLL_INTERVAL_SECS
+        )]
+        price_interval_secs: u64,
+
+        /// Optional HTTPS URL override for the DCRDEX `/api/spots` endpoint.
+        #[arg(long, env = "DCRDATA_DCRDEX_URL")]
+        dcrdex_url: Option<String>,
 
         /// Sustained per-IP requests/sec allowed on `/api/*` and `/insight/api/*` endpoints.
         #[arg(long, env = "DCRDATA_API_RPS", default_value_t = 50.0)]
@@ -428,11 +462,59 @@ async fn main() {
             trust_proxy,
             no_sync,
             no_crawl,
+            no_price,
+            price,
+            price_sources,
+            price_interval_secs,
+            dcrdex_url,
             api_rps,
             api_burst,
             broadcast_rps,
             broadcast_burst,
         } => {
+            let price_enabled = if no_price {
+                false
+            } else if price {
+                true
+            } else {
+                cli.network == DcrNetwork::Mainnet
+            };
+
+            let price_cfg = if price_enabled {
+                let sources = if price_sources.is_empty() {
+                    PriceSource::DEFAULT_SOURCES.to_vec()
+                } else {
+                    match parse_price_sources(&price_sources) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            error!("invalid --price-sources / DCRDATA_PRICE_SOURCES: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                };
+                let dcrdex_endpoint = match dcrdex_url.as_deref() {
+                    Some(raw) => match PriceConfig::validate_dcrdex_url(raw) {
+                        Ok(u) => u,
+                        Err(e) => {
+                            error!("{e}");
+                            std::process::exit(1);
+                        }
+                    },
+                    None => DEFAULT_DCRDEX_URL.to_string(),
+                };
+                let interval_secs = price_interval_secs.max(MIN_PRICE_POLL_INTERVAL_SECS);
+                let stale_secs = interval_secs.saturating_mul(3).max(300);
+                let mut cfg = PriceConfig {
+                    sources,
+                    poll_interval: Duration::from_secs(interval_secs),
+                    stale_after: Duration::from_secs(stale_secs),
+                    ..PriceConfig::default()
+                };
+                cfg.urls.dcrdex = dcrdex_endpoint;
+                Some(cfg)
+            } else {
+                None
+            };
             if let Err(e) = store.backfill_mixing() {
                 error!("failed backfilling StakeShuffle mixing index: {e}");
                 std::process::exit(1);
@@ -529,12 +611,32 @@ async fn main() {
                 });
             }
 
+            let price_snap = if let Some(cfg) = price_cfg {
+                let (svc, snap) = match PriceService::new(cfg) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        error!("failed initializing PriceService: {e}");
+                        std::process::exit(1);
+                    }
+                };
+                let svc = svc.with_events(events_tx.clone());
+                let rx = shutdown_rx.clone();
+                bg_tasks.spawn(async move {
+                    svc.run_forever(rx).await;
+                    "price_feed"
+                });
+                Some(snap)
+            } else {
+                None
+            };
+
             let state = AppState {
                 store: Arc::clone(&store),
                 sync_status,
                 mempool,
                 broadcaster,
                 crawler_snap,
+                price: price_snap,
                 events_tx,
                 shutdown: shutdown_rx.clone(),
                 network: cli.network,
@@ -883,5 +985,53 @@ mod tests {
         assert_eq!(parsed[1].port, None);
         assert_eq!(parsed[2].host, "198.51.100.10");
         assert_eq!(parsed[2].net_type, "ipv4");
+    }
+
+    #[test]
+    fn cli_parses_price_flags_and_rejects_conflicting_toggles() {
+        use clap::Parser as _;
+
+        use super::{Cli, Command, PriceSource, parse_price_sources};
+
+        let cli = Cli::try_parse_from([
+            "dcrdata",
+            "--network",
+            "test",
+            "serve",
+            "--price",
+            "--price-sources",
+            "kraken,dcrdex",
+            "--price-sources",
+            "mexc",
+            "--price-interval-secs",
+            "45",
+            "--dcrdex-url",
+            "https://dex.decred.org/api/spots",
+        ])
+        .unwrap();
+        let Command::Serve {
+            no_price,
+            price,
+            price_sources,
+            price_interval_secs,
+            dcrdex_url,
+            ..
+        } = cli.command
+        else {
+            panic!("expected Serve subcommand");
+        };
+        assert!(!no_price);
+        assert!(price);
+        assert_eq!(price_interval_secs, 45);
+        assert_eq!(
+            dcrdex_url.as_deref(),
+            Some("https://dex.decred.org/api/spots")
+        );
+        assert_eq!(
+            parse_price_sources(&price_sources).unwrap(),
+            vec![PriceSource::Kraken, PriceSource::Dcrdex, PriceSource::Mexc]
+        );
+
+        assert!(Cli::try_parse_from(["dcrdata", "serve", "--price", "--no-price"]).is_err());
     }
 }

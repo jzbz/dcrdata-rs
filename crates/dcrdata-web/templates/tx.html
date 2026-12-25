@@ -41,12 +41,12 @@
   <div class="kpi">
     <div class="label">Total Output</div>
     <div class="value">{{ total_out_dcr }} <span class="text-muted" style="font-size:13px">DCR</span></div>
-    <div class="sub">Input {{ total_in_dcr }} DCR</div>
+    <div class="sub">{% if let Some(u) = total_out_usd %}≈ {{ u }} · {% endif %}Input {{ total_in_dcr }} DCR</div>
   </div>
   <div class="kpi">
     <div class="label">Fee</div>
     <div class="value">{{ fee_dcr }} <span class="text-muted" style="font-size:13px">DCR</span></div>
-    <div class="sub">{{ size_fmt }} B · v{{ version }}</div>
+    <div class="sub">{% if let Some(u) = fee_usd %}≈ {{ u }} · {% endif %}{{ size_fmt }} B · v{{ version }}</div>
   </div>
   <div class="kpi">
     <div class="label">Timestamp</div>

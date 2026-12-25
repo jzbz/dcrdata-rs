@@ -113,6 +113,11 @@
       <div class="row"><span>Indexed</span><span class="v" data-indexed-height>{{ chrome.tip_height }}</span></div>
       <div class="row"><span>Headers</span><span class="v" data-header-height>{{ chrome.header_height }}</span></div>
       <div class="row"><span>Peers</span><span class="v">{{ chrome.peer_count|commas }}</span></div>
+      {% if let Some(usd) = chrome.dcr_usd %}
+      <div class="row"><span>DCR</span><span class="v" data-dcr-usd title="{% if chrome.price_stale %}Cached (stale){% else if let Some(btc) = chrome.dcr_btc %}{{ btc }} BTC{% else %}Live market median{% endif %}">{{ usd }}</span></div>
+      {% else if let Some(btc) = chrome.dcr_btc %}
+      <div class="row"><span>DCR</span><span class="v" data-dcr-btc title="{% if chrome.price_stale %}Cached (stale){% else %}Live market rate{% endif %}">{{ btc }} BTC</span></div>
+      {% endif %}
       <div class="row"><span>dcrdata-rs</span><span class="v">v{{ chrome.version }}</span></div>
     </div>
   </aside>

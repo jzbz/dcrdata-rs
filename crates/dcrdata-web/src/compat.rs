@@ -986,10 +986,9 @@ pub async fn insight_tx(
                 block_meta,
                 confirmations,
             } => {
-                let (bh, bt) = block_meta.map_or_else(
-                    || (None, 0_u64),
-                    |m| (Some(Hash(m.hash).to_string()), u64::from(m.time)),
-                );
+                let (bh, bt) = block_meta.map_or((None, 0_u64), |m| {
+                    (Some(Hash(m.hash).to_string()), u64::from(m.time))
+                });
                 (
                     tx,
                     loc.tx_kind,
@@ -1014,16 +1013,13 @@ pub async fn insight_tx(
                 block_meta,
                 ..
             } => {
-                let (bh, height, bt) = block_meta.map_or_else(
-                    || (None, -1_i64, first_seen),
-                    |m| {
-                        (
-                            Some(Hash(m.hash).to_string()),
-                            i64::from(m.height),
-                            u64::from(m.time),
-                        )
-                    },
-                );
+                let (bh, height, bt) = block_meta.map_or((None, -1_i64, first_seen), |m| {
+                    (
+                        Some(Hash(m.hash).to_string()),
+                        i64::from(m.height),
+                        u64::from(m.time),
+                    )
+                });
                 (
                     tx,
                     kind,
@@ -1395,6 +1391,68 @@ pub async fn insight_estimate_fee(Query(q): Query<EstimateFeeQuery>) -> axum::re
         out.insert("2".to_string(), json!(STANDARD_FEE_DCR_PER_KB));
     }
     Json(Value::Object(out)).into_response()
+}
+
+/// Optional query parameters for `GET /api/exchangerate`.
+#[derive(Deserialize)]
+pub struct ExchangeRateQuery {
+    code: Option<String>,
+}
+
+/// `GET /api/exchangerate` — Go `decred/dcrdata` compatibility exchange-rate endpoint.
+pub async fn dcrdata_exchangerate(
+    State(state): State<AppState>,
+    Query(q): Query<ExchangeRateQuery>,
+) -> axum::response::Response {
+    let Some(price_slot) = &state.price else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "exchange rate monitoring disabled",
+        );
+    };
+    let snap = price_slot.load();
+    match snap.to_compat_exchange_rates(q.code.as_deref()) {
+        Ok(Some(rates)) => {
+            let cache_control = if snap.is_stale() {
+                HeaderValue::from_static("no-cache")
+            } else {
+                HeaderValue::from_static("public, max-age=30")
+            };
+            (
+                StatusCode::OK,
+                [(header::CACHE_CONTROL, cache_control)],
+                Json(rates),
+            )
+                .into_response()
+        }
+        Ok(None) => json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "exchange rate data not yet available",
+        ),
+        Err(bad_code) => json_error(
+            StatusCode::NOT_FOUND,
+            format!("no exchange rate data for code {bad_code:?}"),
+        ),
+    }
+}
+
+/// `GET /api/exchanges/codes` — Go `decred/dcrdata` compatibility list of supported fiat codes.
+pub async fn dcrdata_exchange_codes(State(state): State<AppState>) -> axum::response::Response {
+    let Some(price_slot) = &state.price else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "exchange rate monitoring disabled",
+        );
+    };
+    let snap = price_slot.load();
+    let codes = snap.currency_codes();
+    if codes.is_empty() {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "exchange rate data not yet available",
+        );
+    }
+    Json(codes).into_response()
 }
 
 #[cfg(test)]

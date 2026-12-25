@@ -19,6 +19,7 @@ use dcroxide_wire::MsgTx;
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 
+use crate::price::{PriceSnapshot, fmt_atoms_btc, fmt_atoms_usd, fmt_btc_rate, fmt_usd_price};
 use crate::state::{
     AppState, Chrome, WebCaches, build_svg_series, difficulty_from_bits,
     escape_json_for_html_script, fmt_dcr, fmt_dcr_short, fmt_dcr_signed, fmt_float, fmt_int,
@@ -224,6 +225,14 @@ struct DashboardTemplate {
     pool_size: String,
     treasury_balance: String,
     treasury_tspends: String,
+    price_usd: Option<String>,
+    price_btc: Option<String>,
+    price_stale: bool,
+    price_usd_sources: String,
+    price_btc_sub: String,
+    market_cap_usd: Option<String>,
+    ticket_price_usd: Option<String>,
+    treasury_usd: Option<String>,
     net_reachable: String,
     net_discovered: String,
     net_countries: usize,
@@ -302,6 +311,37 @@ pub async fn dashboard(State(state): State<AppState>) -> Response {
     let ticket_pool_pct =
         mixed_ticket_pool_percent(mix.mixed_ticket_count, summary.current_pool_size);
 
+    let price_snap = state.live_price();
+    let dcr_usd_val = price_snap.as_deref().and_then(PriceSnapshot::dcr_usd_price);
+    let dcr_btc_val = price_snap.as_deref().and_then(PriceSnapshot::dcr_btc_price);
+    let price_stale = price_snap.as_deref().is_some_and(PriceSnapshot::is_stale);
+    let price_usd_sources = price_snap
+        .as_deref()
+        .and_then(|p| p.dcr_usd.as_ref())
+        .map_or_else(String::new, |q| {
+            format!("Median of {} sources", q.sources.len())
+        });
+    let price_btc_sub = price_snap
+        .as_deref()
+        .and_then(|p| p.dcr_btc.as_ref())
+        .map_or_else(String::new, |q| {
+            let prefix = if q.stale { "Cached (stale) · " } else { "" };
+            if q.derived == Some(true) {
+                format!("{prefix}Derived from DCR/USD ÷ BTC/USD")
+            } else {
+                format!("{prefix}Direct ({})", q.sources.join(", "))
+            }
+        });
+    let market_cap_usd = dcr_usd_val.and_then(|u| {
+        (summary.total_issued_atoms > 0).then(|| fmt_atoms_usd(summary.total_issued_atoms, u))
+    });
+    let ticket_price_usd = dcr_usd_val
+        .and_then(|u| (summary.current_sbits > 0).then(|| fmt_atoms_usd(summary.current_sbits, u)));
+    let treasury_usd = dcr_usd_val.and_then(|u| {
+        (summary.treasury_balance_atoms > 0)
+            .then(|| fmt_atoms_usd(summary.treasury_balance_atoms, u))
+    });
+
     render_html(&DashboardTemplate {
         chrome: state.chrome("Dashboard", "dashboard"),
         best_height: tip.map_or_else(|| "—".into(), |h| fmt_int(u64::from(h))),
@@ -313,6 +353,14 @@ pub async fn dashboard(State(state): State<AppState>) -> Response {
         pool_size: fmt_int(u64::from(summary.current_pool_size)),
         treasury_balance: fmt_dcr_short(summary.treasury_balance_atoms),
         treasury_tspends: fmt_int(summary.treasury_tspend_count),
+        price_usd: dcr_usd_val.map(fmt_usd_price),
+        price_btc: dcr_btc_val.map(fmt_btc_rate),
+        price_stale,
+        price_usd_sources,
+        price_btc_sub,
+        market_cap_usd,
+        ticket_price_usd,
+        treasury_usd,
         net_reachable: fmt_int(net.summary.total_reachable as u64),
         net_discovered: fmt_int(net.summary.total_discovered as u64),
         net_countries: net.summary.countries.len(),
@@ -708,7 +756,9 @@ struct TxDetailTemplate {
     size_fmt: String,
     total_in_dcr: String,
     total_out_dcr: String,
+    total_out_usd: Option<String>,
     fee_dcr: String,
+    fee_usd: Option<String>,
     vote_version: Option<u32>,
     vote_bits_hex: Option<String>,
     inputs: Vec<TxInputRow>,
@@ -908,6 +958,12 @@ pub async fn tx_detail(State(state): State<AppState>, Path(txid_str): Path<Strin
     };
 
     let txid_disp = txid.to_string();
+    let dcr_usd_val = state
+        .live_price()
+        .as_deref()
+        .and_then(PriceSnapshot::dcr_usd_price);
+    let total_out_usd = dcr_usd_val.map(|u| fmt_atoms_usd(total_out, u));
+    let fee_usd = dcr_usd_val.and_then(|u| (fee > 0).then(|| fmt_atoms_usd(fee, u)));
     render_html(&TxDetailTemplate {
         chrome: state.chrome(format!("Tx {}", short_hash(&txid_disp)), "blocks"),
         txid: txid_disp,
@@ -931,7 +987,9 @@ pub async fn tx_detail(State(state): State<AppState>, Path(txid_str): Path<Strin
         size_fmt: fmt_int(tx.serialize_size() as u64),
         total_in_dcr: fmt_dcr(total_in),
         total_out_dcr: fmt_dcr(total_out),
+        total_out_usd,
         fee_dcr: fmt_dcr(fee),
+        fee_usd,
         vote_version,
         vote_bits_hex,
         inputs,
@@ -969,6 +1027,7 @@ struct AddressTemplate {
     address: String,
     kind_label: &'static str,
     balance_dcr: String,
+    balance_usd: Option<String>,
     received_dcr: String,
     spent_dcr: String,
     tx_count: String,
@@ -1065,11 +1124,17 @@ pub async fn address_page(
     };
 
     let addr_encoded = addr.encode();
+    let balance_usd = state
+        .live_price()
+        .as_deref()
+        .and_then(PriceSnapshot::dcr_usd_price)
+        .map(|u| fmt_atoms_usd(totals.balance_atoms, u));
     render_html(&AddressTemplate {
         chrome: state.chrome(format!("Address {}", short_hash(&addr_encoded)), "blocks"),
         address: addr_encoded,
         kind_label: addr_key.kind_label(),
         balance_dcr: fmt_dcr(totals.balance_atoms),
+        balance_usd,
         received_dcr: fmt_dcr(totals.received_atoms),
         spent_dcr: fmt_dcr(totals.spent_atoms),
         tx_count: fmt_int(totals.tx_count),
@@ -1177,6 +1242,8 @@ fn parse_addr_cursor(s: &str) -> Option<(u32, u8, u32)> {
 struct StakingTemplate {
     chrome: Chrome,
     ticket_price_dcr: String,
+    ticket_price_usd: Option<String>,
+    ticket_price_btc: Option<String>,
     pool_size: String,
     target_pool_size: String,
     stake_version: u32,
@@ -1206,9 +1273,21 @@ pub async fn staking_page(State(state): State<AppState>) -> Response {
         }
     }
 
+    let price_snap = state.live_price();
+    let ticket_price_usd = price_snap
+        .as_deref()
+        .and_then(PriceSnapshot::dcr_usd_price)
+        .and_then(|u| (summary.current_sbits > 0).then(|| fmt_atoms_usd(summary.current_sbits, u)));
+    let ticket_price_btc = price_snap
+        .as_deref()
+        .and_then(PriceSnapshot::dcr_btc_price)
+        .and_then(|b| (summary.current_sbits > 0).then(|| fmt_atoms_btc(summary.current_sbits, b)));
+
     render_html(&StakingTemplate {
         chrome: state.chrome("Staking & Tickets", "staking"),
         ticket_price_dcr: fmt_dcr(summary.current_sbits),
+        ticket_price_usd,
+        ticket_price_btc,
         pool_size: fmt_int(u64::from(summary.current_pool_size)),
         target_pool_size: fmt_int(target_pool),
         stake_version: summary.current_stake_version,
@@ -1465,6 +1544,7 @@ struct TreasuryEventRow {
 struct TreasuryTemplate {
     chrome: Chrome,
     balance_dcr: String,
+    balance_usd: Option<String>,
     tbase_inflow_dcr: String,
     tadd_inflow_dcr: String,
     tspend_payout_dcr: String,
@@ -1495,9 +1575,19 @@ pub async fn treasury_page(State(state): State<AppState>) -> Response {
         })
         .collect();
 
+    let balance_usd = state
+        .live_price()
+        .as_deref()
+        .and_then(PriceSnapshot::dcr_usd_price)
+        .and_then(|u| {
+            (summary.treasury_balance_atoms > 0)
+                .then(|| fmt_atoms_usd(summary.treasury_balance_atoms, u))
+        });
+
     render_html(&TreasuryTemplate {
         chrome: state.chrome("Decentralized Treasury", "treasury"),
         balance_dcr: fmt_dcr(summary.treasury_balance_atoms),
+        balance_usd,
         tbase_inflow_dcr: fmt_dcr(summary.treasury_tbase_atoms),
         tadd_inflow_dcr: fmt_dcr(summary.treasury_tadd_atoms),
         tspend_payout_dcr: fmt_dcr(summary.treasury_tspend_atoms),

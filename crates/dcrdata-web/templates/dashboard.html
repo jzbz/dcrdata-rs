@@ -27,12 +27,12 @@
   <div class="kpi">
     <div class="label">Ticket Price</div>
     <div class="value">{{ ticket_price }} <span class="text-muted" style="font-size:13px">DCR</span></div>
-    <div class="sub">{{ pool_size }} live tickets in pool</div>
+    <div class="sub">{% if let Some(u) = ticket_price_usd %}≈ {{ u }} · {% endif %}{{ pool_size }} live tickets in pool</div>
   </div>
   <div class="kpi">
     <div class="label">Decentralized Treasury</div>
     <div class="value">{{ treasury_balance }} <span class="text-muted" style="font-size:13px">DCR</span></div>
-    <div class="sub">{{ treasury_tspends }} TSpend payouts indexed</div>
+    <div class="sub">{% if let Some(u) = treasury_usd %}≈ {{ u }} · {% endif %}{{ treasury_tspends }} TSpend payouts indexed</div>
   </div>
   <div class="kpi">
     <div class="label">Reachable Nodes</div>
@@ -44,6 +44,23 @@
     <div class="value">{{ mempool_count|commas }}</div>
     <div class="sub">{{ mempool_bytes }} B · {{ mempool_votes|commas }} votes · {{ mempool_tickets|commas }} tickets</div>
   </div>
+  {% if price_usd.is_some() || price_btc.is_some() %}
+  <div class="kpi">
+    <div class="label">DCR / USD</div>
+    <div class="value" data-dcr-usd>{% if let Some(p) = price_usd %}{{ p }}{% else %}—{% endif %}</div>
+    <div class="sub">{% if price_stale %}Cached (stale) · {% endif %}{{ price_usd_sources }}</div>
+  </div>
+  <div class="kpi">
+    <div class="label">DCR / BTC</div>
+    <div class="value"><span data-dcr-btc>{% if let Some(p) = price_btc %}{{ p }}{% else %}—{% endif %}</span> <span class="text-muted" style="font-size:13px">BTC</span></div>
+    <div class="sub">{{ price_btc_sub }}</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Market Cap</div>
+    <div class="value">{% if let Some(mc) = market_cap_usd %}{{ mc }}{% else %}—{% endif %}</div>
+    <div class="sub">Issued supply × DCR/USD</div>
+  </div>
+  {% endif %}
 </section>
 
 <section class="panel">

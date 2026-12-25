@@ -84,6 +84,7 @@ pub async fn api_index(State(state): State<AppState>) -> Response {
         "endpoints": [
             { "method": "GET",  "path": "/api/v1",                      "description": "API endpoint index" },
             { "method": "GET",  "path": "/api/v1/status",               "description": "Chain, staking, treasury, mempool, and network-map health summary" },
+            { "method": "GET",  "path": "/api/v1/price",                "description": "Cached multi-source DCR/USD and DCR/BTC exchange rates" },
             { "method": "GET",  "path": "/api/v1/blocks",               "query": "from=<height>&limit=<1..100>", "description": "Paginated block summaries" },
             { "method": "GET",  "path": "/api/v1/block/{id}",           "description": "Block header metadata and regular/stake txids (height, hash, or 'best')" },
             { "method": "GET",  "path": "/api/v1/tx/{txid}",            "description": "Confirmed or mempool transaction details" },
@@ -112,6 +113,8 @@ pub async fn api_index(State(state): State<AppState>) -> Response {
             { "method": "GET",  "path": "/api/block/hash/{hash}/verbose", "description": "Go dcrdata compat: verbose block JSON with tx/stx lists" },
             { "method": "GET",  "path": "/api/block/hash/{hash}/tx",    "description": "Go dcrdata compat: block regular and stake txids" },
             { "method": "GET",  "path": "/api/tx/{txid}",               "query": "spends=<bool>", "description": "Go dcrdata compat: decoded transaction JSON with output script versions" },
+            { "method": "GET",  "path": "/api/exchangerate",            "query": "code=<fiat>", "description": "Go dcrdata compat: DCR/BTC fiat exchange rates and per-exchange quotes" },
+            { "method": "GET",  "path": "/api/exchanges/codes",         "description": "Go dcrdata compat: supported fiat currency codes for /api/exchangerate" },
             { "method": "GET",  "path": "/insight/api/addr/{addr}",     "description": "Insight compat: address balance and transaction count summary" },
             { "method": "GET",  "path": "/insight/api/addr/{addr}/{command}", "description": "Insight compat: address utxo, balance, totalReceived, totalSent, unconfirmedBalance" },
             { "method": "GET",  "path": "/insight/api/tx/{txid}",       "description": "Insight compat: transaction JSON with spentTxId/spentIndex/spentHeight" },
@@ -121,6 +124,36 @@ pub async fn api_index(State(state): State<AppState>) -> Response {
         ]
     }))
     .into_response()
+}
+
+/// `GET /api/v1/price` — returns cached multi-source DCR/USD and DCR/BTC exchange rates.
+pub async fn api_price(State(state): State<AppState>) -> Response {
+    let Some(price_slot) = &state.price else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "price feed disabled" })),
+        )
+            .into_response();
+    };
+    let snap = price_slot.load();
+    let Some(body) = snap.to_api_response() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "price data not yet available" })),
+        )
+            .into_response();
+    };
+    let cache_control = if body.stale {
+        HeaderValue::from_static("no-cache")
+    } else {
+        HeaderValue::from_static("public, max-age=30")
+    };
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, cache_control)],
+        Json(body),
+    )
+        .into_response()
 }
 
 /// `GET /api/v1/status` — returns chain, staking, treasury, mempool, and network-map health summary.
@@ -1232,12 +1265,16 @@ async fn handle_ws(
 ) {
     let mut shutdown = state.shutdown.clone();
     let sync = state.sync_status.load();
+    let price = state.live_price();
     let hello = json!({
         "type": "hello",
         "network": state.network.id(),
         "indexed_height": sync.indexed_height,
         "header_height": sync.header_height,
         "syncing": sync.syncing,
+        "dcr_usd": price.as_deref().and_then(crate::price::PriceSnapshot::dcr_usd_price),
+        "dcr_btc": price.as_deref().and_then(crate::price::PriceSnapshot::dcr_btc_price),
+        "price_stale": price.as_deref().is_some_and(crate::price::PriceSnapshot::is_stale),
     });
     if !send_ws_timed(
         &mut socket,

@@ -259,8 +259,39 @@ const syncDotEl = document.querySelector('[data-sync-dot]');
 const syncLabelEl = document.querySelector('[data-sync-label]');
 const indexedHeightEl = document.querySelector('[data-indexed-height]');
 const headerHeightEl = document.querySelector('[data-header-height]');
+const dcrUsdEls = typeof document.querySelectorAll === 'function'
+  ? document.querySelectorAll('[data-dcr-usd]')
+  : [];
+const dcrBtcEls = typeof document.querySelectorAll === 'function'
+  ? document.querySelectorAll('[data-dcr-btc]')
+  : [];
 let knownHeaderHeight = 0;
 let wsConnectedOnce = false;
+
+function fmtUsdPrice(v) {
+  if (!Number.isFinite(v) || v < 0) return null;
+  if (v >= 10000) return `$${Math.round(v).toLocaleString('en-US')}`;
+  if (v >= 1) return `$${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  return `$${v.toFixed(4)}`;
+}
+
+function applyLivePrice(dcrUsd, dcrBtc, stale) {
+  const usdStr = typeof dcrUsd === 'number' ? fmtUsdPrice(dcrUsd) : null;
+  const btcStr = typeof dcrBtc === 'number' && Number.isFinite(dcrBtc) && dcrBtc > 0 ? dcrBtc.toFixed(8) : null;
+  if (usdStr) {
+    for (const el of dcrUsdEls) {
+      el.textContent = usdStr;
+      if (typeof stale === 'boolean') {
+        el.title = stale ? 'Cached (stale)' : (btcStr ? `${btcStr} BTC` : 'Live market median');
+      }
+    }
+  }
+  if (btcStr) {
+    for (const el of dcrBtcEls) {
+      el.textContent = btcStr;
+    }
+  }
+}
 
 function applyLiveHeights(indexedHeight, headerHeight, syncingFlag) {
   const idx = Number.isFinite(indexedHeight) ? Math.max(0, Math.trunc(indexedHeight)) : 0;
@@ -312,11 +343,14 @@ function connectWs() {
           Number(msg.header_height),
           typeof msg.syncing === 'boolean' ? msg.syncing : undefined,
         );
+        applyLivePrice(msg.dcr_usd, msg.dcr_btc, msg.price_stale);
       } else if (msg.type === 'new_block') {
         applyLiveHeights(Number(msg.height), knownHeaderHeight, undefined);
         if (mempoolRoot) scheduleMempoolRefresh();
       } else if (msg.type === 'mempool_tx') {
         if (mempoolRoot) scheduleMempoolRefresh();
+      } else if (msg.type === 'price') {
+        applyLivePrice(msg.dcr_usd, msg.dcr_btc, msg.stale);
       }
     } catch (_) {}
   });

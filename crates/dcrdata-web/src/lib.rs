@@ -4,6 +4,7 @@ pub mod api;
 pub mod assets;
 pub mod compat;
 pub mod pages;
+pub mod price;
 pub mod ratelimit;
 pub mod spv;
 pub mod state;
@@ -15,6 +16,10 @@ use axum::{Extension, Router, middleware};
 use tower_http::compression::CompressionLayer;
 use tower_http::set_header::SetResponseHeaderLayer;
 
+pub use price::{
+    DEFAULT_DCRDEX_URL, DEFAULT_PRICE_POLL_INTERVAL_SECS, MIN_PRICE_POLL_INTERVAL_SECS,
+    PriceConfig, PriceService, PriceSnapshot, PriceSource, parse_price_sources,
+};
 pub use ratelimit::{RateLimitConfig, RateLimiter};
 pub use state::{AppState, Chrome};
 
@@ -79,6 +84,7 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
         // REST JSON API (/api/v1)
         .route("/api/v1", get(api::api_index))
         .route("/api/v1/status", get(api::api_status))
+        .route("/api/v1/price", get(api::api_price))
         .route("/api/v1/blocks", get(api::api_blocks))
         .route("/api/v1/block/{id}", get(api::api_block))
         .route("/api/v1/tx/{txid}", get(api::api_tx))
@@ -139,6 +145,8 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
         )
         .route("/api/block/{idx}/tx", get(compat::dcrdata_block_tx))
         .route("/api/tx/{txid}", get(compat::dcrdata_tx))
+        .route("/api/exchangerate", get(compat::dcrdata_exchangerate))
+        .route("/api/exchanges/codes", get(compat::dcrdata_exchange_codes))
         // BitPay Insight compatibility API (/insight/api/*)
         .route(
             "/insight/api/addr/{address}",
@@ -241,6 +249,7 @@ mod tests {
             mempool: Arc::new(Mempool::new()),
             broadcaster: Arc::new(TxBroadcaster::new()),
             crawler_snap: Arc::new(ArcSwap::from_pointee(snap)),
+            price: None,
             events_tx,
             shutdown,
             network,
@@ -3861,6 +3870,7 @@ assert.equal(brandEl.title, 'explorer.testnet.decredcommunity.org');
             mempool: Arc::new(Mempool::new()),
             broadcaster: Arc::new(TxBroadcaster::new()),
             crawler_snap: Arc::clone(&crawler_snap),
+            price: None,
             events_tx,
             shutdown: tokio::sync::watch::channel(false).1,
             network: DcrNetwork::Simnet,
@@ -4050,5 +4060,467 @@ assert.equal(brandEl.title, 'explorer.testnet.decredcommunity.org');
             }
         }
         assert!(saw_429, "tools endpoints must enforce dedicated rate limit");
+    }
+
+    #[tokio::test]
+    async fn price_endpoints_compat_ws_ui_and_stale_fallback_work_end_to_end() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // Validate CLI parsing helpers first.
+        let srcs = parse_price_sources(&["kraken, dcrdex".into(), "mexc".into(), "kraken".into()])
+            .unwrap();
+        assert_eq!(
+            srcs,
+            vec![PriceSource::Kraken, PriceSource::Dcrdex, PriceSource::Mexc]
+        );
+        assert!(parse_price_sources(&["notanexchange".into()]).is_err());
+        assert!(PriceConfig::validate_dcrdex_url("http://dex.decred.org/api/spots").is_err());
+        assert!(PriceConfig::validate_dcrdex_url("https://dex.decred.org/api/spots").is_ok());
+
+        // Start a local mock exchange HTTP server with a failure toggle and hit counter.
+        let fail_all = Arc::new(AtomicBool::new(false));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        let mock_router = {
+            let f1 = Arc::clone(&fail_all);
+            let h1 = Arc::clone(&hits);
+            let f2 = Arc::clone(&fail_all);
+            let h2 = Arc::clone(&hits);
+            let f3 = Arc::clone(&fail_all);
+            let h3 = Arc::clone(&hits);
+            let f4 = Arc::clone(&fail_all);
+            let h4 = Arc::clone(&hits);
+            let f5 = Arc::clone(&fail_all);
+            let h5 = Arc::clone(&hits);
+            let f6 = Arc::clone(&fail_all);
+            let h6 = Arc::clone(&hits);
+            Router::new()
+                .route(
+                    "/kraken",
+                    get(move || {
+                        let f = Arc::clone(&f1);
+                        let h = Arc::clone(&h1);
+                        async move {
+                            h.fetch_add(1, Ordering::Relaxed);
+                            if f.load(Ordering::Relaxed) {
+                                return (StatusCode::INTERNAL_SERVER_ERROR, "down").into_response();
+                            }
+                            (
+                                StatusCode::OK,
+                                r#"{"result":{"DCRUSD":{"a":["10.02","1","1"],"b":["9.98","1","1"],"c":["10.00","1"],"v":["1000","12000"],"o":"9.80"},"XXBTZUSD":{"a":["50010","1","1"],"b":["49990","1","1"],"c":["50000","1"]},"USDTZUSD":{"a":["1.0001","1","1"],"b":["0.9999","1","1"],"c":["1.0000","1"]}},"error":[]}"#,
+                            )
+                                .into_response()
+                        }
+                    }),
+                )
+                .route(
+                    "/binance",
+                    get(move || {
+                        let f = Arc::clone(&f2);
+                        let h = Arc::clone(&h2);
+                        async move {
+                            h.fetch_add(1, Ordering::Relaxed);
+                            if f.load(Ordering::Relaxed) {
+                                return (StatusCode::INTERNAL_SERVER_ERROR, "down").into_response();
+                            }
+                            let body = format!(
+                                r#"{{"symbol":"DCRUSDT","priceChange":"0.20","lastPrice":"10.10","bidPrice":"10.09","askPrice":"10.11","volume":"16000","quoteVolume":"161600","closeTime":{now_ms}}}"#
+                            );
+                            (StatusCode::OK, body).into_response()
+                        }
+                    }),
+                )
+                .route(
+                    "/mexc",
+                    get(move || {
+                        let f = Arc::clone(&f3);
+                        let h = Arc::clone(&h3);
+                        async move {
+                            h.fetch_add(1, Ordering::Relaxed);
+                            if f.load(Ordering::Relaxed) {
+                                return (StatusCode::INTERNAL_SERVER_ERROR, "down").into_response();
+                            }
+                            let body = format!(
+                                r#"{{"symbol":"DCRUSDT","priceChange":"0.15","lastPrice":"10.20","bidPrice":"10.18","askPrice":"10.22","volume":"8000","quoteVolume":"81600","closeTime":{now_ms}}}"#
+                            );
+                            (StatusCode::OK, body).into_response()
+                        }
+                    }),
+                )
+                .route(
+                    "/dcrdex",
+                    get(move || {
+                        let f = Arc::clone(&f4);
+                        let h = Arc::clone(&h4);
+                        async move {
+                            h.fetch_add(1, Ordering::Relaxed);
+                            if f.load(Ordering::Relaxed) {
+                                return (StatusCode::INTERNAL_SERVER_ERROR, "down").into_response();
+                            }
+                            let body = format!(
+                                r#"[{{"stamp":{now_ms},"baseID":42,"quoteID":0,"rate":20100,"vol24":180000000000,"change24":0.01}}]"#
+                            );
+                            (StatusCode::OK, body).into_response()
+                        }
+                    }),
+                )
+                .route(
+                    "/coinbase-btc",
+                    get(move || {
+                        let f = Arc::clone(&f5);
+                        let h = Arc::clone(&h5);
+                        async move {
+                            h.fetch_add(1, Ordering::Relaxed);
+                            if f.load(Ordering::Relaxed) {
+                                return (StatusCode::INTERNAL_SERVER_ERROR, "down").into_response();
+                            }
+                            (
+                                StatusCode::OK,
+                                r#"{"data":{"currency":"BTC","rates":{"USD":"50000.0","EUR":"45000.0"}}}"#,
+                            )
+                                .into_response()
+                        }
+                    }),
+                )
+                .route(
+                    "/coinbase-usdt",
+                    get(move || {
+                        let f = Arc::clone(&f6);
+                        let h = Arc::clone(&h6);
+                        async move {
+                            h.fetch_add(1, Ordering::Relaxed);
+                            if f.load(Ordering::Relaxed) {
+                                return (StatusCode::INTERNAL_SERVER_ERROR, "down").into_response();
+                            }
+                            (
+                                StatusCode::OK,
+                                r#"{"data":{"currency":"USDT","rates":{"USD":"1.000"}}}"#,
+                            )
+                                .into_response()
+                        }
+                    }),
+                )
+        };
+
+        let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_handle = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_router).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024).unwrap());
+
+        // 1. Disabled price feed returns 503 and omits price cards from dashboard.
+        let disabled_state = test_state(
+            Arc::clone(&store),
+            DcrNetwork::Mainnet,
+            NetworkSnapshot::default(),
+        );
+        let disabled_app = build_router(disabled_state);
+        for uri in ["/api/v1/price", "/api/exchangerate", "/api/exchanges/codes"] {
+            let r = disabled_app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "disabled {uri}"
+            );
+        }
+        let dash_disabled = disabled_app
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let dash_disabled_html = String::from_utf8(
+            axum::body::to_bytes(dash_disabled.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!dash_disabled_html.contains("DCR / USD"));
+
+        // 2. Enabled price feed before first fetch returns 503.
+        let base = format!("http://{mock_addr}");
+        let mut cfg = PriceConfig {
+            sources: vec![
+                PriceSource::Kraken,
+                PriceSource::Binance,
+                PriceSource::Mexc,
+                PriceSource::Dcrdex,
+                PriceSource::Coinbase,
+            ],
+            https_only: false,
+            ..PriceConfig::default()
+        };
+        cfg.urls.kraken = format!("{base}/kraken");
+        cfg.urls.binance = format!("{base}/binance");
+        cfg.urls.mexc = format!("{base}/mexc");
+        cfg.urls.dcrdex = format!("{base}/dcrdex");
+        cfg.urls.coinbase_btc = format!("{base}/coinbase-btc");
+        cfg.urls.coinbase_usdt = format!("{base}/coinbase-usdt");
+
+        let mut state = test_state(
+            Arc::clone(&store),
+            DcrNetwork::Mainnet,
+            NetworkSnapshot::default(),
+        );
+        let mut ws_rx = state.events_tx.subscribe();
+        let (mut svc, price_snap) = PriceService::new(cfg).unwrap();
+        svc = svc.with_events(state.events_tx.clone());
+        state.price = Some(Arc::clone(&price_snap));
+        let app = build_router(state);
+
+        let cold_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/price")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cold_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            0,
+            "request must never fetch outbound"
+        );
+
+        // 3. Background fetch populates cache and emits LiveEvent::Price.
+        let snap = svc.fetch_once().await;
+        assert!(snap.has_data());
+        let hits_after_fetch = hits.load(Ordering::Relaxed);
+        assert!(hits_after_fetch >= 6);
+
+        let ev = ws_rx
+            .try_recv()
+            .expect("expected LiveEvent::Price broadcast");
+        let ev_json = serde_json::to_value(&ev).unwrap();
+        assert_eq!(ev_json["type"].as_str(), Some("price"));
+        assert!((ev_json["dcr_usd"].as_f64().unwrap() - 10.10).abs() < 1e-6);
+        assert!((ev_json["dcr_btc"].as_f64().unwrap() - 0.000_201).abs() < 1e-9);
+
+        // 4. Native /api/v1/price returns fresh cached data with zero outbound requests.
+        let price_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/price")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(price_resp.status(), StatusCode::OK);
+        assert_eq!(
+            price_resp
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+        assert_eq!(
+            price_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=30")
+        );
+        let pj: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(price_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!((pj["dcr_usd"].as_f64().unwrap() - 10.10).abs() < 1e-6);
+        assert!((pj["dcr_btc"].as_f64().unwrap() - 0.000_201).abs() < 1e-9);
+        assert!((pj["btc_usd"].as_f64().unwrap() - 50_000.0).abs() < 1e-3);
+        assert_eq!(pj["stale"].as_bool(), Some(false));
+        assert_eq!(pj["pairs"]["dcr_btc"]["derived"].as_bool(), Some(false));
+
+        // 5. Compat /api/exchangerate, ?code=EUR, unknown ?code, and /api/exchanges/codes.
+        let xc_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/exchangerate")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(xc_resp.status(), StatusCode::OK);
+        let xj: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(xc_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(xj["index"].as_str(), Some("USD"));
+        assert!((xj["dcrPrice"].as_f64().unwrap() - 10.10).abs() < 1e-6);
+        assert!((xj["btcPrice"].as_f64().unwrap() - 50_000.0).abs() < 1e-3);
+        assert!(
+            xj["exchanges"]["kraken"]["DCR-USD"]["price"]
+                .as_f64()
+                .is_some()
+        );
+        assert!(
+            xj["exchanges"]["dcrdex"]["DCR-BTC"]["price"]
+                .as_f64()
+                .is_some()
+        );
+
+        let eur_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/exchangerate?code=EUR")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(eur_resp.status(), StatusCode::OK);
+        let ej: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(eur_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ej["index"].as_str(), Some("EUR"));
+        assert!((ej["dcrPrice"].as_f64().unwrap() - 9.09).abs() < 1e-6);
+        assert!((ej["btcPrice"].as_f64().unwrap() - 45_000.0).abs() < 1e-3);
+        assert!(ej.get("exchanges").is_none());
+
+        let bad_code = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/exchangerate?code=NOPE")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_code.status(), StatusCode::NOT_FOUND);
+
+        let codes_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/exchanges/codes")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(codes_resp.status(), StatusCode::OK);
+        let codes: Vec<String> = serde_json::from_slice(
+            &axum::body::to_bytes(codes_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(codes, vec!["EUR".to_string(), "USD".to_string()]);
+
+        // Confirm zero outbound requests were triggered by any HTTP endpoint call.
+        assert_eq!(hits.load(Ordering::Relaxed), hits_after_fetch);
+
+        // 6. Verify /api/v1 index, /api docs, and Dashboard HTML surface the price endpoints & values.
+        let idx_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let idx_str = String::from_utf8(
+            axum::body::to_bytes(idx_resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(idx_str.contains("/api/v1/price"));
+        assert!(idx_str.contains("/api/exchangerate"));
+        assert!(idx_str.contains("/api/exchanges/codes"));
+
+        let api_docs = app
+            .clone()
+            .oneshot(Request::builder().uri("/api").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let api_docs_html = String::from_utf8(
+            axum::body::to_bytes(api_docs.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(api_docs_html.contains("/api/v1/price"));
+        assert!(api_docs_html.contains("exchangerate"));
+
+        let dash_live = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let dash_live_html = String::from_utf8(
+            axum::body::to_bytes(dash_live.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(dash_live_html.contains("DCR / USD"));
+        assert!(dash_live_html.contains("$10.10"));
+        assert!(dash_live_html.contains("0.00020100"));
+
+        // 7. Full outage retains cached rates with stale=true and Cache-Control: no-cache.
+        fail_all.store(true, Ordering::Relaxed);
+        let stale_snap = svc.fetch_once().await;
+        assert!(stale_snap.is_stale());
+
+        let stale_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/price")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale_resp.status(), StatusCode::OK);
+        assert_eq!(
+            stale_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+        let sj: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(stale_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sj["stale"].as_bool(), Some(true));
+        assert!((sj["dcr_usd"].as_f64().unwrap() - 10.10).abs() < 1e-6);
+
+        mock_handle.abort();
     }
 }

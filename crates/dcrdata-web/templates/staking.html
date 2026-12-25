@@ -12,7 +12,7 @@
   <div class="kpi">
     <div class="label">Ticket Price (sBits)</div>
     <div class="value">{{ ticket_price_dcr }} <span class="text-muted" style="font-size:13px">DCR</span></div>
-    <div class="sub">Window size {{ window_size|commas }} blocks</div>
+    <div class="sub">{% if let Some(u) = ticket_price_usd %}≈ {{ u }}{% if let Some(b) = ticket_price_btc %} ({{ b }}){% endif %} · {% endif %}Window size {{ window_size|commas }} blocks</div>
   </div>
   <div class="kpi">
     <div class="label">Live Ticket Pool</div>

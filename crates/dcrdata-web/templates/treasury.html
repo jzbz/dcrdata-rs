@@ -12,7 +12,7 @@
   <div class="kpi">
     <div class="label">Treasury Balance</div>
     <div class="value">{{ balance_dcr }} <span class="text-muted" style="font-size:13px">DCR</span></div>
-    <div class="sub">Net on-chain decentralized balance</div>
+    <div class="sub">{% if let Some(u) = balance_usd %}≈ {{ u }} · {% endif %}Net on-chain decentralized balance</div>
   </div>
   <div class="kpi">
     <div class="label">TreasuryBase Inflows</div>
