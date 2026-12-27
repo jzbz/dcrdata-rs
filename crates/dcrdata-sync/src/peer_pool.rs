@@ -340,7 +340,8 @@ pub async fn discover_candidates(
     out
 }
 
-/// Builds a sync-oriented [`PeerConfig`] for `network`.
+/// Builds a sync-oriented [`PeerConfig`] for `network` with transaction relay and
+/// `sendheaders` enabled (suitable for live mempool/tip streaming and P2P relays).
 pub fn sync_peer_config(network: DcrNetwork, start_height: u32, timeout: Duration) -> PeerConfig {
     let mut cfg = PeerConfig::new(network);
     cfg.start_height = start_height as i32;
@@ -350,15 +351,29 @@ pub fn sync_peer_config(network: DcrNetwork, start_height: u32, timeout: Duratio
     cfg
 }
 
-/// Connects to a single candidate peer and returns `(PeerConnection, ConnectedPeerInfo)`.
-pub async fn connect_peer(
-    addr: SocketAddr,
+/// Builds a bulk-sync [`PeerConfig`] for header and block downloads (`relay = false`,
+/// `send_headers = false`) so peers do not push unsolicited mempool `inv` or
+/// `sendheaders` tip announcements mid-IBD.
+pub fn bulk_sync_peer_config(
     network: DcrNetwork,
     start_height: u32,
     timeout: Duration,
+) -> PeerConfig {
+    let mut cfg = PeerConfig::new(network);
+    cfg.start_height = start_height as i32;
+    cfg.relay = false;
+    cfg.send_headers = false;
+    cfg.timeout = timeout;
+    cfg
+}
+
+/// Connects to a single candidate peer using `cfg` and returns
+/// `(PeerConnection, ConnectedPeerInfo)`.
+pub async fn connect_peer_with_config(
+    addr: SocketAddr,
+    cfg: &PeerConfig,
 ) -> Result<(PeerConnection, ConnectedPeerInfo)> {
-    let cfg = sync_peer_config(network, start_height, timeout);
-    let conn = PeerConnection::connect(addr, &cfg).await?;
+    let conn = PeerConnection::connect(addr, cfg).await?;
     let v = conn.peer_version();
     let info = ConnectedPeerInfo {
         addr,
@@ -371,16 +386,27 @@ pub async fn connect_peer(
     Ok((conn, info))
 }
 
-/// Connects to the first reachable full-node peer from `candidates` (requiring `SFNodeNetwork`).
-pub async fn connect_best_full_node(
-    candidates: &[SocketAddr],
+/// Connects to a single candidate peer and returns `(PeerConnection, ConnectedPeerInfo)`.
+pub async fn connect_peer(
+    addr: SocketAddr,
     network: DcrNetwork,
     start_height: u32,
     timeout: Duration,
 ) -> Result<(PeerConnection, ConnectedPeerInfo)> {
-    let dial_timeout = timeout.min(Duration::from_secs(5));
+    let cfg = sync_peer_config(network, start_height, timeout);
+    connect_peer_with_config(addr, &cfg).await
+}
+
+/// Connects to the first reachable full-node peer from `candidates` using `cfg`
+/// (requiring `SFNodeNetwork`).
+pub async fn connect_best_full_node_with_config(
+    candidates: &[SocketAddr],
+    cfg: &PeerConfig,
+) -> Result<(PeerConnection, ConnectedPeerInfo)> {
+    let mut dial_cfg = cfg.clone();
+    dial_cfg.timeout = cfg.timeout.min(Duration::from_secs(5));
     for &addr in candidates {
-        match connect_peer(addr, network, start_height, dial_timeout).await {
+        match connect_peer_with_config(addr, &dial_cfg).await {
             Ok((conn, info)) if info.is_full_node() => {
                 info!(
                     "connected sync peer {addr} ({}, height={}, pver={}, services=0x{:x})",
@@ -400,6 +426,17 @@ pub async fn connect_best_full_node(
         }
     }
     Err(SyncError::NoPeers)
+}
+
+/// Connects to the first reachable full-node peer from `candidates` (requiring `SFNodeNetwork`).
+pub async fn connect_best_full_node(
+    candidates: &[SocketAddr],
+    network: DcrNetwork,
+    start_height: u32,
+    timeout: Duration,
+) -> Result<(PeerConnection, ConnectedPeerInfo)> {
+    let cfg = sync_peer_config(network, start_height, timeout);
+    connect_best_full_node_with_config(candidates, &cfg).await
 }
 
 #[cfg(test)]

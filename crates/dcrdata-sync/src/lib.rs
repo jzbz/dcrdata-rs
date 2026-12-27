@@ -39,7 +39,8 @@ pub use mempool::{
     validate_broadcast_tx, validate_relay_tx,
 };
 pub use peer_pool::{
-    ConnectedPeerInfo, canonical_ip_subnet, connect_best_full_node, connect_peer,
+    ConnectedPeerInfo, bulk_sync_peer_config, canonical_ip_subnet, connect_best_full_node,
+    connect_best_full_node_with_config, connect_peer, connect_peer_with_config,
     discover_candidates, is_routable_clearnet, parse_seeder_response, query_https_seeders,
     sanitize_peer_str, sync_peer_config,
 };
@@ -179,15 +180,12 @@ impl SyncEngine {
         }
 
         let start_h = self.store.chain_summary()?.header_height.unwrap_or(0);
+        let peer_cfg =
+            bulk_sync_peer_config(self.cfg.network, start_h, self.cfg.blocks.peer_timeout);
         let (mut primary, peer_info) = tokio::select! {
             biased;
             () = wait_for_shutdown(&mut stop_rx) => return Err(SyncError::Shutdown),
-            res = connect_best_full_node(
-                &candidates,
-                self.cfg.network,
-                start_h,
-                self.cfg.blocks.peer_timeout,
-            ) => res?,
+            res = connect_best_full_node_with_config(&candidates, &peer_cfg) => res?,
         };
 
         self.update_status(|s| {
@@ -2834,6 +2832,401 @@ mod tests {
         assert!(
             rotated.is_ok(),
             "live peer worker remained stuck on silent peer A ignoring Pings instead of rotating to peer B"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_headers_ignores_unsolicited_disconnected_announcements_and_rejects_large_or_excessive()
+     {
+        let network = DcrNetwork::Simnet;
+        let net = network.currency_net();
+        let genesis = &network.params().genesis_block;
+
+        let blk1 = mine_simnet_block(
+            genesis.block_hash(),
+            1,
+            genesis.header.timestamp + 60,
+            Vec::new(),
+            Vec::new(),
+        );
+        let blk2 = mine_simnet_block(
+            blk1.block_hash(),
+            2,
+            blk1.header.timestamp + 60,
+            Vec::new(),
+            Vec::new(),
+        );
+
+        let make_disconnected_hdr = |seed: u8, prev: Hash, height: u32| {
+            let mut hdr = blk1.header;
+            hdr.prev_block = prev;
+            hdr.height = height;
+            hdr.nonce = u32::from(seed);
+            hdr
+        };
+
+        // 1. Short unsolicited disconnected `Headers` pushes (e.g. `sendheaders` announcing a new
+        //    tip block while IBD is still behind) must be ignored so the actual `getheaders` reply
+        //    is processed cleanly.
+        let dir_ok = tempdir().unwrap();
+        let store_ok = Arc::new(ChainStore::open(dir_ok.path(), network, 8 * 1024 * 1024).unwrap());
+        let listener_ok = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_ok = listener_ok.local_addr().unwrap();
+        let h1 = blk1.header;
+        let h2 = blk2.header;
+        let tip_push_1 = make_disconnected_hdr(1, Hash([0xaa; 32]), 999_999);
+        let tip_push_2a = make_disconnected_hdr(2, Hash([0xbb; 32]), 1_000_000);
+        let tip_push_2b = make_disconnected_hdr(3, tip_push_2a.block_hash(), 1_000_001);
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener_ok.accept().await else {
+                return;
+            };
+            let Some(Message::Version(v)) = read_wire_msg(&mut sock, net).await else {
+                return;
+            };
+            let reply_ver = Message::Version(MsgVersion {
+                protocol_version: PROTOCOL_VERSION as i32,
+                services: ServiceFlag::NODE_NETWORK,
+                timestamp: v.timestamp,
+                addr_you: NetAddress::default(),
+                addr_me: NetAddress::default(),
+                nonce: v.nonce.wrapping_add(1),
+                user_agent: "/mock-dcrd:2.1.7/".into(),
+                last_block: 1_000_001,
+                disable_relay_tx: false,
+            });
+            write_wire_msg(&mut sock, &reply_ver, net).await;
+            write_wire_msg(&mut sock, &Message::VerAck, net).await;
+
+            let mut getheaders_seen = 0usize;
+            while let Some(msg) = read_wire_msg(&mut sock, net).await {
+                if matches!(msg, Message::GetHeaders(_)) {
+                    getheaders_seen += 1;
+                    if getheaders_seen == 1 {
+                        // Push a 1-header unsolicited tip announcement right before the real reply.
+                        write_wire_msg(
+                            &mut sock,
+                            &Message::Headers(MsgHeaders {
+                                headers: vec![tip_push_1],
+                            }),
+                            net,
+                        )
+                        .await;
+                        write_wire_msg(
+                            &mut sock,
+                            &Message::Headers(MsgHeaders {
+                                headers: vec![h1, h2],
+                            }),
+                            net,
+                        )
+                        .await;
+                    } else {
+                        // Push a 2-header unsolicited reorg announcement before the empty reply.
+                        write_wire_msg(
+                            &mut sock,
+                            &Message::Headers(MsgHeaders {
+                                headers: vec![tip_push_2a, tip_push_2b],
+                            }),
+                            net,
+                        )
+                        .await;
+                        write_wire_msg(
+                            &mut sock,
+                            &Message::Headers(MsgHeaders {
+                                headers: Vec::new(),
+                            }),
+                            net,
+                        )
+                        .await;
+                        break;
+                    }
+                }
+            }
+        });
+
+        let (mut peer_ok, _) = crate::connect_peer(addr_ok, network, 0, Duration::from_secs(3))
+            .await
+            .unwrap();
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let report = crate::sync_headers_from_peer(&store_ok, &mut peer_ok, None, &stop_rx)
+            .await
+            .expect("short unsolicited tip announcements must be ignored");
+        assert_eq!(report.tip_height, 2);
+        assert_eq!(report.headers_added, 2);
+
+        // 2. A large (>8 headers) disconnected `Headers` batch must fail immediately rather than
+        //    being skipped and waiting for the reply deadline.
+        let dir_large = tempdir().unwrap();
+        let store_large =
+            Arc::new(ChainStore::open(dir_large.path(), network, 8 * 1024 * 1024).unwrap());
+        let listener_large = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_large = listener_large.local_addr().unwrap();
+        let mut large_batch = Vec::with_capacity(9);
+        let mut prev = Hash([0xcc; 32]);
+        for i in 0..9u8 {
+            let hdr = make_disconnected_hdr(i, prev, 500_000 + u32::from(i));
+            prev = hdr.block_hash();
+            large_batch.push(hdr);
+        }
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener_large.accept().await else {
+                return;
+            };
+            let Some(Message::Version(v)) = read_wire_msg(&mut sock, net).await else {
+                return;
+            };
+            write_wire_msg(
+                &mut sock,
+                &Message::Version(MsgVersion {
+                    protocol_version: PROTOCOL_VERSION as i32,
+                    services: ServiceFlag::NODE_NETWORK,
+                    timestamp: v.timestamp,
+                    addr_you: NetAddress::default(),
+                    addr_me: NetAddress::default(),
+                    nonce: v.nonce.wrapping_add(1),
+                    user_agent: "/mock-bad:1.0/".into(),
+                    last_block: 500_010,
+                    disable_relay_tx: false,
+                }),
+                net,
+            )
+            .await;
+            write_wire_msg(&mut sock, &Message::VerAck, net).await;
+            while let Some(msg) = read_wire_msg(&mut sock, net).await {
+                if matches!(msg, Message::GetHeaders(_)) {
+                    write_wire_msg(
+                        &mut sock,
+                        &Message::Headers(MsgHeaders {
+                            headers: large_batch.clone(),
+                        }),
+                        net,
+                    )
+                    .await;
+                    break;
+                }
+            }
+        });
+
+        let (mut peer_large, _) =
+            crate::connect_peer(addr_large, network, 0, Duration::from_secs(3))
+                .await
+                .unwrap();
+        let err_large = tokio::time::timeout(
+            Duration::from_secs(2),
+            crate::sync_headers_from_peer(&store_large, &mut peer_large, None, &stop_rx),
+        )
+        .await
+        .expect("large disconnected batch must fail promptly")
+        .unwrap_err();
+        assert!(
+            err_large.to_string().contains("disconnected headers"),
+            "unexpected error: {err_large}"
+        );
+
+        // 3. Spamming more than 8 consecutive 1-header disconnected frames must also fail promptly.
+        let dir_spam = tempdir().unwrap();
+        let store_spam =
+            Arc::new(ChainStore::open(dir_spam.path(), network, 8 * 1024 * 1024).unwrap());
+        let listener_spam = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_spam = listener_spam.local_addr().unwrap();
+        let spam_hdr = make_disconnected_hdr(99, Hash([0xdd; 32]), 800_000);
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener_spam.accept().await else {
+                return;
+            };
+            let Some(Message::Version(v)) = read_wire_msg(&mut sock, net).await else {
+                return;
+            };
+            write_wire_msg(
+                &mut sock,
+                &Message::Version(MsgVersion {
+                    protocol_version: PROTOCOL_VERSION as i32,
+                    services: ServiceFlag::NODE_NETWORK,
+                    timestamp: v.timestamp,
+                    addr_you: NetAddress::default(),
+                    addr_me: NetAddress::default(),
+                    nonce: v.nonce.wrapping_add(1),
+                    user_agent: "/mock-spam:1.0/".into(),
+                    last_block: 800_000,
+                    disable_relay_tx: false,
+                }),
+                net,
+            )
+            .await;
+            write_wire_msg(&mut sock, &Message::VerAck, net).await;
+            while let Some(msg) = read_wire_msg(&mut sock, net).await {
+                if matches!(msg, Message::GetHeaders(_)) {
+                    for _ in 0..9 {
+                        write_wire_msg(
+                            &mut sock,
+                            &Message::Headers(MsgHeaders {
+                                headers: vec![spam_hdr],
+                            }),
+                            net,
+                        )
+                        .await;
+                    }
+                    break;
+                }
+            }
+        });
+
+        let (mut peer_spam, _) = crate::connect_peer(addr_spam, network, 0, Duration::from_secs(3))
+            .await
+            .unwrap();
+        let err_spam = tokio::time::timeout(
+            Duration::from_secs(2),
+            crate::sync_headers_from_peer(&store_spam, &mut peer_spam, None, &stop_rx),
+        )
+        .await
+        .expect("excessive unsolicited header announcements must fail promptly")
+        .unwrap_err();
+        assert!(
+            err_spam.to_string().contains("disconnected headers"),
+            "unexpected error: {err_spam}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_once_bulk_peers_disable_tx_relay_and_do_not_send_sendheaders() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let dir = tempdir().unwrap();
+        let network = DcrNetwork::Simnet;
+        let net = network.currency_net();
+        let store = Arc::new(ChainStore::open(dir.path(), network, 8 * 1024 * 1024).unwrap());
+        let genesis = &network.params().genesis_block;
+        let coinbase1 = MsgTx {
+            ser_type: dcroxide_wire::TxSerializeType::Full,
+            version: dcroxide_stake::TX_VERSION_TREASURY,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: Hash::ZERO,
+                    index: u32::MAX,
+                    tree: 0,
+                },
+                sequence: u32::MAX,
+                value_in: 100_000_000,
+                block_height: 0,
+                block_index: u32::MAX,
+                signature_script: vec![0x01, 0x01, 0x02, 0x03],
+            }],
+            tx_out: vec![TxOut {
+                value: 100_000_000,
+                version: 0,
+                pk_script: vec![0x51],
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let blk1 = mine_simnet_block(
+            genesis.block_hash(),
+            1,
+            genesis.header.timestamp + 60,
+            vec![coinbase1],
+            Vec::new(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let saw_sendheaders = Arc::new(AtomicBool::new(false));
+        let saw_relay_enabled = Arc::new(AtomicBool::new(false));
+        let conn_count = Arc::new(AtomicUsize::new(0));
+
+        let saw_sh_bg = Arc::clone(&saw_sendheaders);
+        let saw_relay_bg = Arc::clone(&saw_relay_enabled);
+        let conn_count_bg = Arc::clone(&conn_count);
+        let blk1_clone = blk1.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let saw_sh = Arc::clone(&saw_sh_bg);
+                let saw_relay = Arc::clone(&saw_relay_bg);
+                let count = Arc::clone(&conn_count_bg);
+                let b1 = blk1_clone.clone();
+                tokio::spawn(async move {
+                    let Some(Message::Version(v)) = read_wire_msg(&mut sock, net).await else {
+                        return;
+                    };
+                    count.fetch_add(1, Ordering::SeqCst);
+                    if !v.disable_relay_tx {
+                        saw_relay.store(true, Ordering::SeqCst);
+                    }
+                    write_wire_msg(
+                        &mut sock,
+                        &Message::Version(MsgVersion {
+                            protocol_version: PROTOCOL_VERSION as i32,
+                            services: ServiceFlag::NODE_NETWORK,
+                            timestamp: v.timestamp,
+                            addr_you: NetAddress::default(),
+                            addr_me: NetAddress::default(),
+                            nonce: v.nonce.wrapping_add(1),
+                            user_agent: "/mock-dcrd:2.1.7/".into(),
+                            last_block: 1,
+                            disable_relay_tx: false,
+                        }),
+                        net,
+                    )
+                    .await;
+                    write_wire_msg(&mut sock, &Message::VerAck, net).await;
+
+                    let mut sent_headers = false;
+                    while let Some(msg) = read_wire_msg(&mut sock, net).await {
+                        match msg {
+                            Message::SendHeaders => {
+                                saw_sh.store(true, Ordering::SeqCst);
+                            }
+                            Message::GetHeaders(_) => {
+                                let headers = if sent_headers {
+                                    Vec::new()
+                                } else {
+                                    sent_headers = true;
+                                    vec![b1.header]
+                                };
+                                write_wire_msg(
+                                    &mut sock,
+                                    &Message::Headers(MsgHeaders { headers }),
+                                    net,
+                                )
+                                .await;
+                            }
+                            Message::GetData(gd) => {
+                                for item in gd.inv_list {
+                                    if item.hash == b1.block_hash() {
+                                        write_wire_msg(&mut sock, &Message::Block(b1.clone()), net)
+                                            .await;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut cfg = SyncConfig::for_network(network);
+        cfg.connect_peers = vec![peer_addr];
+        cfg.blocks.workers = 1;
+        cfg.blocks.peer_timeout = Duration::from_secs(3);
+
+        let (engine, _status) = SyncEngine::new(Arc::clone(&store), cfg);
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let snap = engine.sync_once(&stop_rx).await.unwrap();
+        server.abort();
+
+        assert_eq!(snap.header_height, 1);
+        assert_eq!(snap.indexed_height, 1);
+        assert!(
+            conn_count.load(Ordering::SeqCst) >= 2,
+            "expected both primary header-sync and block-worker connections"
+        );
+        assert!(
+            !saw_sendheaders.load(Ordering::SeqCst),
+            "bulk header/block sync connections must not request sendheaders"
+        );
+        assert!(
+            !saw_relay_enabled.load(Ordering::SeqCst),
+            "bulk header/block sync connections must set disable_relay_tx=true"
         );
     }
 }

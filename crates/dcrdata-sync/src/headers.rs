@@ -15,7 +15,7 @@ use dcroxide_wire::{
     NetAddressType,
 };
 use tokio::sync::watch;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::checkpoints::{
     add_u256_be, block_work_from_bits, highest_checkpoint_at_or_below, verify_checkpoint,
@@ -30,6 +30,12 @@ const MAX_DISCOVERED_PEERS: usize = 256;
 const HEADER_REPLY_DEADLINE: Duration = Duration::from_secs(60);
 /// Maximum non-`headers` frames tolerated while waiting for a single `headers` reply.
 const MAX_NON_MATCHING_FRAMES: usize = 256;
+/// Maximum headers in an unsolicited `sendheaders` tip announcement that may be ignored
+/// if its parent is unknown while waiting for a `getheaders` reply (`dcrd` caps
+/// unsolicited header announcements at 8 headers).
+const MAX_UNSOLICITED_HEADER_ANNOUNCEMENT: usize = 8;
+/// Maximum unsolicited disconnected `headers` announcements ignored per `getheaders` reply.
+const MAX_UNSOLICITED_HEADER_FRAMES: usize = 8;
 /// Maximum allowed clock drift into the future for a block header timestamp (2 hours).
 const MAX_TIME_OFFSET_SECS: i64 = 2 * 60 * 60;
 /// Number of prior blocks used for Decred's median-time-past (MTP) calculation.
@@ -727,6 +733,7 @@ pub async fn sync_headers_from_peer(
 
             let deadline = Instant::now() + HEADER_REPLY_DEADLINE;
             let mut non_matching_frames = 0usize;
+            let mut unsolicited_headers = 0usize;
             let mut stop_rx = shutdown.clone();
             let batch = loop {
                 if *stop_rx.borrow_and_update() {
@@ -745,7 +752,39 @@ pub async fn sync_headers_from_peer(
                     }
                 };
                 match msg {
-                    Message::Headers(h) => break h.headers,
+                    Message::Headers(h) => {
+                        if h.headers.is_empty() || h.headers[0].prev_block == logical_tip_hash {
+                            break h.headers;
+                        }
+                        let first_prev = h.headers[0].prev_block;
+                        let parent_known = pending_store
+                            .iter()
+                            .any(|(_, m)| Hash(m.hash) == first_prev)
+                            || store.get_header_height_by_hash(&first_prev)?.is_some();
+                        if parent_known {
+                            break h.headers;
+                        }
+                        if h.headers.len() <= MAX_UNSOLICITED_HEADER_ANNOUNCEMENT
+                            && unsolicited_headers < MAX_UNSOLICITED_HEADER_FRAMES
+                        {
+                            unsolicited_headers += 1;
+                            non_matching_frames += 1;
+                            if non_matching_frames > MAX_NON_MATCHING_FRAMES {
+                                return Err(SyncError::Protocol(
+                                    "peer sent too many non-headers frames while waiting for headers"
+                                        .into(),
+                                ));
+                            }
+                            debug!(
+                                "ignoring unsolicited disconnected headers announcement ({} header(s), unknown parent {first_prev}) while waiting for getheaders reply",
+                                h.headers.len()
+                            );
+                            continue;
+                        }
+                        return Err(SyncError::Protocol(format!(
+                            "received disconnected headers starting from unknown parent {first_prev}"
+                        )));
+                    }
                     other => {
                         non_matching_frames += 1;
                         if non_matching_frames > MAX_NON_MATCHING_FRAMES {
