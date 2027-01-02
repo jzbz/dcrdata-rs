@@ -61,7 +61,7 @@
             {% endif %}
           </td>
           <td class="api-param mono">64-char hex txid</td>
-          <td class="api-desc">Confirmed or unconfirmed transaction summary, tree, kind, fee, and vote metadata.</td>
+          <td class="api-desc">Confirmed or unconfirmed transaction summary, tree, kind, fee, vote, StakeShuffle mixing, and atomic swap metadata.</td>
         </tr>
         <tr>
           <td class="nowrap"><span class="badge badge-teal">GET</span></td>
@@ -92,6 +92,12 @@
           <td class="mono nowrap"><a class="link" href="/api/v1/privacy">/api/v1/privacy</a></td>
           <td class="api-param">—</td>
           <td class="api-desc">StakeShuffle / CoinShuffle++ live anonymity set, mixed tickets, denomination breakdown, daily history, and recent mixing transactions.</td>
+        </tr>
+        <tr>
+          <td class="nowrap"><span class="badge badge-teal">GET</span></td>
+          <td class="mono nowrap"><a class="link" href="/api/v1/swaps">/api/v1/swaps</a></td>
+          <td class="api-param mono">?from=&lt;height&gt;&amp;limit=&lt;1..200&gt;</td>
+          <td class="api-desc">On-chain atomic swap summary, UTC daily volume and DCRDEX buy/sell split, and paginated recent redemptions/refunds.</td>
         </tr>
         <tr>
           <td class="nowrap"><span class="badge badge-teal">GET</span></td>

@@ -10,6 +10,9 @@
     {% if let Some(ml) = mix_kind_label %}
       <span class="{{ mix_badge_class }}">{{ ml }}</span>
     {% endif %}
+    {% if let Some(sl) = swap_badge_label %}
+      <span class="{{ swap_badge_class }}">{{ sl }}</span>
+    {% endif %}
     <span class="badge">{{ tree_label }} Tree</span>
     {% if disapproved %}
       <span class="badge badge-rose">Disapproved by Stakeholders</span>
@@ -76,6 +79,80 @@
 </section>
 {% endif %}
 
+{% if !swaps.is_empty() %}
+<section class="panel">
+  <div class="panel-head">
+    <h2>Atomic Swap Metadata{% if swaps.len() > 1 %} ({{ swaps.len()|commas }}){% endif %}</h2>
+    <a class="link" href="/swaps">Atomic swaps →</a>
+  </div>
+  {% for sw in swaps %}
+  <div class="panel-body kv-grid"{% if !loop.first %} style="border-top:1px solid var(--border)"{% endif %}>
+    <div class="kv">
+      <div class="k">Role &amp; Status</div>
+      <div class="v flex" style="gap:6px;flex-wrap:wrap">
+        <span class="{{ sw.role_badge_class }}">{{ sw.role_label }}</span>
+        <span class="{{ sw.status_badge_class }}">{{ sw.status_label }}</span>
+        {% if let Some(dl) = sw.direction_label %}
+          <span class="{{ sw.direction_badge_class }}">{{ dl }}</span>
+        {% endif %}
+      </div>
+    </div>
+    <div class="kv">
+      <div class="k">Swap Amount</div>
+      <div class="v mono">{{ sw.amount_dcr }} DCR</div>
+    </div>
+    {% if sw.is_contract %}
+    <div class="kv">
+      <div class="k">Spending Transaction</div>
+      <div class="v mono">
+        <a class="link" href="/tx/{{ sw.spend_txid }}">{{ sw.spend_txid_short }}:{{ sw.spend_vin }}</a>
+        {% if let Some(sh) = sw.spend_height %}
+          <span class="text-muted"> (block <a class="link" href="/block/{{ sh }}">#{{ sh|commas }}</a>)</span>
+        {% endif %}
+      </div>
+    </div>
+    {% else %}
+    <div class="kv">
+      <div class="k">Contract Outpoint</div>
+      <div class="v mono">
+        <a class="link" href="/tx/{{ sw.contract_txid }}">{{ sw.contract_txid_short }}:{{ sw.contract_vout }}</a>
+        {% if let Some(fh) = sw.funding_height %}
+          <span class="text-muted"> (block <a class="link" href="/block/{{ fh }}">#{{ fh|commas }}</a>)</span>
+        {% endif %}
+      </div>
+    </div>
+    {% endif %}
+    <div class="kv">
+      <div class="k">Refund Locktime</div>
+      <div class="v mono">{{ sw.lock_time_display }}</div>
+    </div>
+    {% if let Some(addr) = sw.recipient_address %}
+    <div class="kv">
+      <div class="k">Recipient Address</div>
+      <div class="v mono"><a class="link" href="/address/{{ addr }}">{{ addr }}</a></div>
+    </div>
+    {% endif %}
+    {% if let Some(addr) = sw.refund_address %}
+    <div class="kv">
+      <div class="k">Refund Address</div>
+      <div class="v mono"><a class="link" href="/address/{{ addr }}">{{ addr }}</a></div>
+    </div>
+    {% endif %}
+    <div class="kv">
+      <div class="k">Secret Hash (SHA-256)</div>
+      <div class="v mono" style="word-break:break-all">{{ sw.secret_hash }}</div>
+    </div>
+    {% if let Some(sec) = sw.secret_hex %}
+    <div class="kv">
+      <div class="k">Revealed Secret</div>
+      <div class="v mono" style="word-break:break-all">{{ sec }}</div>
+    </div>
+    {% endif %}
+  </div>
+  {% endfor %}
+</section>
+{% endif %}
+
 {% if let Some(vv) = vote_version %}
 <section class="panel">
   <div class="panel-head"><h2>Stakeholder Vote Metadata (SSGen)</h2></div>
@@ -112,6 +189,9 @@
               <span class="badge badge-teal">{{ lbl }}</span>
             {% else %}
               <a class="link" href="/tx/{{ inp.prev_txid }}">{{ inp.prev_txid_short }}:{{ inp.prev_vout }}</a>
+              {% if let Some(sb) = inp.swap_badge %}
+                <span class="{{ sb.1 }}" style="margin-left:6px">{{ sb.0 }}</span>
+              {% endif %}
             {% endif %}
           </td>
           <td>{{ inp.prev_tree }}</td>
@@ -150,6 +230,7 @@
           <td>
             <span class="badge">{{ out.script_kind }}</span>
             {% if out.is_mixed %}<span class="badge badge-cyan">Mixed</span>{% endif %}
+            {% if let Some(sb) = out.swap_badge %}<span class="{{ sb.1 }}">{{ sb.0 }}</span>{% endif %}
           </td>
           <td class="num">{{ out.value_dcr }}</td>
           <td class="mono">

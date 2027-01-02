@@ -20,10 +20,13 @@ use crate::error::{DbError, Result};
 use crate::network::DcrNetwork;
 use crate::types::{
     AddrKey, AddrTotals, AddrUndoDelta, AgendaChoiceTally, AgendaSummary, BlockHeaderInfo,
-    BlockMeta, BlockMixUndo, BlockUndo, ChainSummary, DailyMixStats, DailyStats, HeaderMeta,
-    MIX_UTXO_FLAG_STAKE_TREE, MIX_UTXO_FLAG_TICKET, MixEvent, MixTreeUndo, MixTxKind,
-    MixingSummary, PowEra, ResolvedAddrUtxo, ScriptKind, TreasuryEvent, TreasuryEventKind,
-    TreeUndo, TxKind, TxLoc, UtxoEntry, classify_mix_tx, classify_tx, cspp_denom_index,
+    BlockMeta, BlockMixUndo, BlockSwapUndo, BlockUndo, ChainSummary, DailyMixStats, DailyStats,
+    DailySwapStats, HeaderMeta, MIN_SWAP_SIG_SCRIPT_LEN, MIX_UTXO_FLAG_STAKE_TREE,
+    MIX_UTXO_FLAG_TICKET, MixEvent, MixTreeUndo, MixTxKind, MixingSummary, PowEra,
+    ResolvedAddrUtxo, ScriptKind, SwapDirection, SwapEvent, SwapStatus, SwapSummary, SwapUndoEvent,
+    TreasuryEvent, TreasuryEventKind, TreeUndo, TxKind, TxLoc, TxSwapAnnotation, TxSwapRole,
+    UtxoEntry, classify_mix_tx, classify_tx, cspp_denom_index, extract_swap_from_sig_script,
+    infer_dex_swap_direction,
 };
 
 /// Maximum possible Decred supply in atoms (21,000,000 DCR).
@@ -198,6 +201,7 @@ const META_KEY_NETWORK: &str = "network";
 const META_KEY_SUMMARY: &str = "chain_summary";
 const META_KEY_MIXING_SUMMARY: &str = "mixing_summary";
 const META_KEY_MIXING_BACKFILLED: &str = "mixing_backfilled_height";
+const META_KEY_SWAP_SUMMARY: &str = "swap_summary";
 
 // ── redb table definitions ───────────────────────────────────────────────────
 
@@ -235,6 +239,12 @@ const MIX_EVENTS: TableDefinition<(u32, u32), &[u8]> = TableDefinition::new("mix
 const MIX_DAILY: TableDefinition<u32, &[u8]> = TableDefinition::new("mix_daily");
 /// Additive rolling per-height mixing undo records: `height -> BlockMixUndo`.
 const MIX_UNDO: TableDefinition<u32, &[u8]> = TableDefinition::new("mix_undo");
+/// Atomic swap spend events: `(height, event_idx) -> SwapEvent`.
+const SWAP_EVENTS: TableDefinition<(u32, u32), &[u8]> = TableDefinition::new("swap_events");
+/// Per-UTC-day atomic swap aggregates: `utc_day -> DailySwapStats`.
+const SWAP_DAILY: TableDefinition<u32, &[u8]> = TableDefinition::new("swap_daily");
+/// Rolling per-height atomic swap undo records: `height -> BlockSwapUndo`.
+const SWAP_UNDO: TableDefinition<u32, &[u8]> = TableDefinition::new("swap_undo");
 /// Additive archive of active disapproved regular transaction locations:
 /// `(txid, height) -> TxLoc` (`disapproved: true`).
 const DISAPPROVED_TX_LOCS: TableDefinition<OutPointKey<'_>, &[u8]> =
@@ -384,6 +394,8 @@ type DailyStatsCacheKey = (Option<u32>, [u8; 32]);
 type DailyStatsCache = Mutex<Option<(DailyStatsCacheKey, Arc<Vec<(u32, DailyStats)>>)>>;
 type DailyMixCacheKey = (Option<u32>, [u8; 32], Option<u32>, u64, u64);
 type DailyMixCache = Mutex<Option<(DailyMixCacheKey, Arc<Vec<(u32, DailyMixStats)>>)>>;
+type DailySwapCacheKey = (Option<u32>, [u8; 32], u64, u64);
+type DailySwapCache = Mutex<Option<(DailySwapCacheKey, Arc<Vec<(u32, DailySwapStats)>>)>>;
 
 /// Embedded `redb` + LZ4-segment Decred blockchain store.
 pub struct ChainStore {
@@ -394,6 +406,7 @@ pub struct ChainStore {
     spv_headers: Mutex<File>,
     daily_stats_cache: DailyStatsCache,
     daily_mix_cache: DailyMixCache,
+    daily_swap_cache: DailySwapCache,
     network: DcrNetwork,
 }
 
@@ -425,6 +438,7 @@ impl ChainStore {
             spv_headers: Mutex::new(spv_headers),
             daily_stats_cache: Mutex::new(None),
             daily_mix_cache: Mutex::new(None),
+            daily_swap_cache: Mutex::new(None),
             network,
         };
         store.init_tables()?;
@@ -458,19 +472,24 @@ impl ChainStore {
         self.blobs.sync_count()
     }
 
-    /// Reads chain and StakeShuffle mixing status metadata from `chain.redb` strictly
-    /// read-only without creating directories, opening `spv_headers.dat`, starting write
-    /// transactions, or running `reconcile_blob_tail()`.
+    /// Reads chain, StakeShuffle mixing, and atomic swap status metadata from `chain.redb`
+    /// strictly read-only without creating directories, opening `spv_headers.dat`, starting
+    /// write transactions, or running `reconcile_blob_tail()`.
     pub fn read_status_read_only(
         data_dir: impl AsRef<Path>,
-    ) -> Result<(ChainSummary, Option<u32>, MixingSummary)> {
+    ) -> Result<(ChainSummary, Option<u32>, MixingSummary, SwapSummary)> {
         let db_path = data_dir.as_ref().join("chain.redb");
         let db = ReadOnlyDatabase::open(&db_path)?;
         let txn = db.begin_read()?;
         let meta = match txn.open_table(META) {
             Ok(tbl) => tbl,
             Err(redb::TableError::TableDoesNotExist(_)) => {
-                return Ok((ChainSummary::default(), None, MixingSummary::default()));
+                return Ok((
+                    ChainSummary::default(),
+                    None,
+                    MixingSummary::default(),
+                    SwapSummary::default(),
+                ));
             }
             Err(e) => return Err(e.into()),
         };
@@ -496,7 +515,11 @@ impl ChainStore {
             Some(v) => decode(v.value())?,
             None => MixingSummary::default(),
         };
-        Ok((summary, mix_backfilled, mix_summary))
+        let swap_summary = match meta.get(META_KEY_SWAP_SUMMARY)? {
+            Some(v) => decode(v.value())?,
+            None => SwapSummary::default(),
+        };
+        Ok((summary, mix_backfilled, mix_summary, swap_summary))
     }
 
     /// Rewinds `blocks/blkNNNNN.dat` to the exact end offset of the highest committed block
@@ -563,6 +586,9 @@ impl ChainStore {
             let _ = txn.open_table(MIX_EVENTS)?;
             let _ = txn.open_table(MIX_DAILY)?;
             let _ = txn.open_table(MIX_UNDO)?;
+            let _ = txn.open_table(SWAP_EVENTS)?;
+            let _ = txn.open_table(SWAP_DAILY)?;
+            let _ = txn.open_table(SWAP_UNDO)?;
             let _ = txn.open_table(DISAPPROVED_TX_LOCS)?;
 
             let existing_ver = meta
@@ -916,6 +942,9 @@ impl ChainStore {
                 let mut mix_events_tbl = txn.open_table(MIX_EVENTS)?;
                 let mut mix_daily_tbl = txn.open_table(MIX_DAILY)?;
                 let mut mix_undo_tbl = txn.open_table(MIX_UNDO)?;
+                let mut swap_events_tbl = txn.open_table(SWAP_EVENTS)?;
+                let mut swap_daily_tbl = txn.open_table(SWAP_DAILY)?;
+                let mut swap_undo_tbl = txn.open_table(SWAP_UNDO)?;
 
                 let mut summary: ChainSummary = meta_tbl
                     .get(META_KEY_SUMMARY)?
@@ -924,6 +953,11 @@ impl ChainStore {
                     .unwrap_or_default();
                 let mut mixing_summary: MixingSummary = meta_tbl
                     .get(META_KEY_MIXING_SUMMARY)?
+                    .map(|v| decode(v.value()))
+                    .transpose()?
+                    .unwrap_or_default();
+                let mut swap_summary: SwapSummary = meta_tbl
+                    .get(META_KEY_SWAP_SUMMARY)?
                     .map(|v| decode(v.value()))
                     .transpose()?
                     .unwrap_or_default();
@@ -1115,6 +1149,20 @@ impl ChainStore {
                             }
                         }
 
+                        if let Some(parent_swap_undo) =
+                            overlay.swap_undo.remove_returning(parent_h, |h| {
+                                swap_undo_tbl.get(h)?.map(|v| decode(v.value())).transpose()
+                            })?
+                        {
+                            undo_swap_block_events(
+                                parent_h,
+                                &parent_swap_undo,
+                                &swap_daily_tbl,
+                                &mut overlay,
+                                &mut swap_summary,
+                            )?;
+                        }
+
                         let parent_meta_opt = overlay
                             .blocks
                             .get(parent_h, |h| {
@@ -1158,6 +1206,7 @@ impl ChainStore {
                     let (
                         regular_undo,
                         regular_mix_undo,
+                        regular_swap_events,
                         regular_out_atoms,
                         regular_fees_atoms,
                         pow_subsidy_atoms,
@@ -1168,9 +1217,11 @@ impl ChainStore {
                         treasury_active,
                         self.network,
                         preseeded_sbss,
+                        &blocks_tbl,
                         &utxos_tbl,
                         &mixed_utxos_tbl,
                         mixing_enabled.then_some((&mut mixing_summary, has_db_mixed_utxos)),
+                        &mut swap_summary,
                         &mut overlay,
                     )?;
 
@@ -1373,6 +1424,43 @@ impl ChainStore {
                             overlay.mix_undo.remove_blind(prune_h);
                         }
                     }
+
+                    // 8. Update daily atomic swap stats and rolling swap undo log.
+                    if !regular_swap_events.is_empty() {
+                        let mut swap_daily: DailySwapStats = overlay
+                            .swap_daily
+                            .get(day, |d| {
+                                swap_daily_tbl
+                                    .get(d)?
+                                    .map(|v| decode(v.value()))
+                                    .transpose()
+                            })?
+                            .copied()
+                            .unwrap_or_default();
+                        for ev in &regular_swap_events {
+                            apply_daily_swap_event_add(
+                                &mut swap_daily,
+                                ev.status,
+                                ev.direction,
+                                ev.amount_atoms,
+                            );
+                        }
+                        overlay.swap_daily.insert_any(day, swap_daily);
+                        overlay.swap_undo.insert_fresh(
+                            *height,
+                            BlockSwapUndo {
+                                day,
+                                events: regular_swap_events,
+                            },
+                        );
+                    }
+                    if let Some(prune_h) = height.checked_sub(MAX_UNDO_DEPTH)
+                        && swap_summary
+                            .first_swap_height
+                            .is_some_and(|fh| prune_h >= fh)
+                    {
+                        overlay.swap_undo.remove_blind(prune_h);
+                    }
                 }
 
                 if !overlay.disapproved_tx_locs.entries.is_empty() {
@@ -1398,6 +1486,9 @@ impl ChainStore {
                     &mut mix_events_tbl,
                     &mut mix_daily_tbl,
                     &mut mix_undo_tbl,
+                    &mut swap_events_tbl,
+                    &mut swap_daily_tbl,
+                    &mut swap_undo_tbl,
                 )?;
                 meta_tbl.insert(META_KEY_SUMMARY, encode(&summary)?.as_slice())?;
                 if mixing_enabled {
@@ -1410,6 +1501,10 @@ impl ChainStore {
                         meta_tbl.insert(META_KEY_MIXING_BACKFILLED, encode(&tip_h)?.as_slice())?;
                     }
                 }
+                if any_disapproved {
+                    refresh_swap_height_bounds(&mut swap_summary, &swap_events_tbl)?;
+                }
+                meta_tbl.insert(META_KEY_SWAP_SUMMARY, encode(&swap_summary)?.as_slice())?;
                 let confirmed_txids = if collect_txids {
                     blocks
                         .iter()
@@ -1461,6 +1556,9 @@ impl ChainStore {
             let mut mix_events_tbl = txn.open_table(MIX_EVENTS)?;
             let mut mix_daily_tbl = txn.open_table(MIX_DAILY)?;
             let mut mix_undo_tbl = txn.open_table(MIX_UNDO)?;
+            let mut swap_events_tbl = txn.open_table(SWAP_EVENTS)?;
+            let mut swap_daily_tbl = txn.open_table(SWAP_DAILY)?;
+            let mut swap_undo_tbl = txn.open_table(SWAP_UNDO)?;
             let mut disapproved_tx_locs_tbl = txn.open_table(DISAPPROVED_TX_LOCS)?;
 
             let mut summary: ChainSummary = meta_tbl
@@ -1470,6 +1568,11 @@ impl ChainStore {
                 .unwrap_or_default();
             let mut mixing_summary: MixingSummary = meta_tbl
                 .get(META_KEY_MIXING_SUMMARY)?
+                .map(|v| decode(v.value()))
+                .transpose()?
+                .unwrap_or_default();
+            let mut swap_summary: SwapSummary = meta_tbl
+                .get(META_KEY_SWAP_SUMMARY)?
                 .map(|v| decode(v.value()))
                 .transpose()?
                 .unwrap_or_default();
@@ -1572,6 +1675,19 @@ impl ChainStore {
                             }
                         }
                     }
+                }
+
+                // Reverse atomic swap state for this block.
+                if let Some(swap_undo) = overlay.swap_undo.remove_returning(h, |k| {
+                    swap_undo_tbl.get(k)?.map(|v| decode(v.value())).transpose()
+                })? {
+                    undo_swap_block_events(
+                        h,
+                        &swap_undo,
+                        &swap_daily_tbl,
+                        &mut overlay,
+                        &mut swap_summary,
+                    )?;
                 }
 
                 // Reverse vote tallies.
@@ -1696,6 +1812,7 @@ impl ChainStore {
                         let (
                             restored_reg_undo,
                             restored_reg_mix_undo,
+                            restored_swap_events,
                             _,
                             restored_fees,
                             _restored_pow,
@@ -1706,9 +1823,11 @@ impl ChainStore {
                             parent_treasury,
                             self.network,
                             None,
+                            &blocks_tbl,
                             &utxos_tbl,
                             &mixed_utxos_tbl,
                             mixing_enabled.then_some((&mut mixing_summary, true)),
+                            &mut swap_summary,
                             &mut overlay,
                         )?;
                         parent_meta.regular_disapproved = false;
@@ -1787,6 +1906,35 @@ impl ChainStore {
                                 overlay.mix_undo.insert_any(parent_h, parent_mix_undo);
                             }
                         }
+
+                        if !restored_swap_events.is_empty() {
+                            let mut psd: DailySwapStats = overlay
+                                .swap_daily
+                                .get(parent_day, |d| {
+                                    swap_daily_tbl
+                                        .get(d)?
+                                        .map(|v| decode(v.value()))
+                                        .transpose()
+                                })?
+                                .copied()
+                                .unwrap_or_default();
+                            for ev in &restored_swap_events {
+                                apply_daily_swap_event_add(
+                                    &mut psd,
+                                    ev.status,
+                                    ev.direction,
+                                    ev.amount_atoms,
+                                );
+                            }
+                            overlay.swap_daily.insert_any(parent_day, psd);
+                            overlay.swap_undo.insert_any(
+                                parent_h,
+                                BlockSwapUndo {
+                                    day: parent_day,
+                                    events: restored_swap_events,
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -1822,6 +1970,9 @@ impl ChainStore {
                 &mut mix_events_tbl,
                 &mut mix_daily_tbl,
                 &mut mix_undo_tbl,
+                &mut swap_events_tbl,
+                &mut swap_daily_tbl,
+                &mut swap_undo_tbl,
             )?;
 
             for txid in rolled_back_reg_txids {
@@ -1950,6 +2101,8 @@ impl ChainStore {
             } else if mixing_backfilled_height.is_some_and(|bh| bh > target_height) {
                 meta_tbl.remove(META_KEY_MIXING_BACKFILLED)?;
             }
+            refresh_swap_height_bounds(&mut swap_summary, &swap_events_tbl)?;
+            meta_tbl.insert(META_KEY_SWAP_SUMMARY, encode(&swap_summary)?.as_slice())?;
             summary
         };
         self.sync_blobs_if_dirty()?;
@@ -2990,6 +3143,266 @@ impl ChainStore {
         Ok(out)
     }
 
+    // ── Atomic swap queries ──────────────────────────────────────────────────
+
+    /// Returns the current [`SwapSummary`] (or default zeros if no swaps have been indexed).
+    pub fn swap_summary(&self) -> Result<SwapSummary> {
+        let txn = self.db.begin_read()?;
+        let meta = txn.open_table(META)?;
+        match meta.get(META_KEY_SWAP_SUMMARY)? {
+            Some(v) => decode(v.value()),
+            None => Ok(SwapSummary::default()),
+        }
+    }
+
+    /// Lists atomic swap events in reverse chronological order (`height DESC, event_idx DESC`).
+    ///
+    /// When `from_height` is `Some(max_h)`, restricts results to blocks `height <= max_h`
+    /// so callers can page through older swaps without scanning newer heights.
+    pub fn list_swap_events(
+        &self,
+        from_height: Option<u32>,
+        limit: usize,
+    ) -> Result<Vec<SwapEvent>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(SWAP_EVENTS)?;
+        let mut out = Vec::with_capacity(limit.min(256));
+        if let Some(max_h) = from_height {
+            for item in table.range(..=(max_h, u32::MAX))?.rev() {
+                let (_, v) = item?;
+                out.push(decode(v.value())?);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        } else {
+            for item in table.iter()?.rev() {
+                let (_, v) = item?;
+                out.push(decode(v.value())?);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns all daily atomic swap statistics `(utc_day, DailySwapStats)` sorted ascending
+    /// by UTC day, reusing a tip- and swap-count-keyed in-memory snapshot across reads.
+    pub fn list_daily_swap_stats_arc(&self) -> Result<Arc<Vec<(u32, DailySwapStats)>>> {
+        let txn = self.db.begin_read()?;
+        let meta = txn.open_table(META)?;
+        let summary: ChainSummary = meta
+            .get(META_KEY_SUMMARY)?
+            .map(|v| decode(v.value()))
+            .transpose()?
+            .unwrap_or_default();
+        let swaps: SwapSummary = meta
+            .get(META_KEY_SWAP_SUMMARY)?
+            .map(|v| decode(v.value()))
+            .transpose()?
+            .unwrap_or_default();
+        let cache_key = (
+            summary.indexed_height,
+            summary.indexed_hash,
+            swaps.total_redeem_count,
+            swaps.total_refund_count,
+        );
+        if let Ok(guard) = self.daily_swap_cache.lock()
+            && let Some((cached_key, cached)) = guard.as_ref()
+            && *cached_key == cache_key
+        {
+            return Ok(Arc::clone(cached));
+        }
+
+        let table = txn.open_table(SWAP_DAILY)?;
+        let mut out = Vec::new();
+        for item in table.iter()? {
+            let (k, v) = item?;
+            out.push((k.value(), decode(v.value())?));
+        }
+        let arc = Arc::new(out);
+        if let Ok(mut guard) = self.daily_swap_cache.lock() {
+            *guard = Some((cache_key, Arc::clone(&arc)));
+        }
+        Ok(arc)
+    }
+
+    /// Returns all daily atomic swap statistics `(utc_day, DailySwapStats)` sorted ascending
+    /// by UTC day.
+    pub fn list_daily_swap_stats(&self) -> Result<Vec<(u32, DailySwapStats)>> {
+        Ok((*self.list_daily_swap_stats_arc()?).clone())
+    }
+
+    /// Returns the most recent UTC day's atomic swap statistics `(utc_day, DailySwapStats)`.
+    pub fn latest_daily_swap_stats(&self) -> Result<Option<(u32, DailySwapStats)>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(SWAP_DAILY)?;
+        table
+            .last()?
+            .map(|(k, v)| Ok((k.value(), decode(v.value())?)))
+            .transpose()
+    }
+
+    /// On-demand atomic swap inspection for a single transaction without requiring any extra
+    /// per-transaction database index.
+    ///
+    /// - Inspects `tx.tx_in` signature scripts for atomic swap redemptions and refunds
+    ///   (supported for both confirmed and unconfirmed regular transactions).
+    /// - For confirmed, non-disapproved regular transactions, inspects spent P2SH outputs via
+    ///   `spent_outputs` to identify funded atomic swap contracts whose spend revealed the
+    ///   contract redeem script.
+    pub fn inspect_tx_swaps(
+        &self,
+        txid: &Hash,
+        tx: &MsgTx,
+        loc: Option<&TxLoc>,
+        block_time: Option<u32>,
+        spent_outputs: &[Option<(Hash, u32)>],
+    ) -> Result<Vec<TxSwapAnnotation>> {
+        if loc.is_some_and(|l| l.tree != 0 || l.disapproved) {
+            return Ok(Vec::new());
+        }
+
+        let mut annotations = Vec::new();
+        let mut tx_cache: HashMap<Hash, Option<(TxLoc, MsgTx)>> = HashMap::new();
+        let mut time_cache: HashMap<u32, u32> = HashMap::new();
+
+        // 1. Check spending inputs for atomic swap redemptions / refunds.
+        for (vin_usize, inp) in tx.tx_in.iter().enumerate() {
+            let prev_txid = inp.previous_out_point.hash;
+            let prev_vout = inp.previous_out_point.index;
+            if prev_txid == Hash::ZERO && prev_vout == u32::MAX {
+                continue;
+            }
+            if inp.signature_script.len() < MIN_SWAP_SIG_SCRIPT_LEN {
+                continue;
+            }
+            let Some(parsed) = extract_swap_from_sig_script(&inp.signature_script) else {
+                continue;
+            };
+
+            if let std::collections::hash_map::Entry::Vacant(e) = tx_cache.entry(prev_txid) {
+                e.insert(self.read_tx(&prev_txid)?);
+            }
+            let (amount_atoms, funding_height, funding_time) = if let Some((prev_loc, prev_tx)) =
+                tx_cache.get(&prev_txid).and_then(|o| o.as_ref())
+            {
+                let Some(prev_out) = prev_tx.tx_out.get(prev_vout as usize) else {
+                    continue;
+                };
+                if AddrKey::from_script(prev_out.version, &prev_out.pk_script, self.network).0
+                    != ScriptKind::P2sh
+                {
+                    continue;
+                }
+                let f_time = if let Some(&t) = time_cache.get(&prev_loc.height) {
+                    Some(t)
+                } else if let Some(meta) = self.get_block_meta(prev_loc.height)? {
+                    time_cache.insert(prev_loc.height, meta.time);
+                    Some(meta.time)
+                } else {
+                    None
+                };
+                (
+                    u64::try_from(prev_out.value).unwrap_or(0),
+                    Some(prev_loc.height),
+                    f_time,
+                )
+            } else {
+                (u64::try_from(inp.value_in).unwrap_or(0), None, None)
+            };
+
+            let direction =
+                funding_time.and_then(|ft| infer_dex_swap_direction(parsed.lock_time, ft));
+            let role = match parsed.status {
+                SwapStatus::Redeemed => TxSwapRole::Redeem,
+                SwapStatus::Refunded => TxSwapRole::Refund,
+            };
+            annotations.push(TxSwapAnnotation {
+                role,
+                status: parsed.status,
+                vin: Some(vin_usize as u32),
+                vout: None,
+                contract_txid: *prev_txid.as_bytes(),
+                contract_vout: prev_vout,
+                spend_txid: *txid.as_bytes(),
+                spend_vin: vin_usize as u32,
+                funding_height,
+                funding_time,
+                spend_height: loc.map(|l| l.height),
+                amount_atoms,
+                direction,
+                lock_time: parsed.lock_time,
+                secret_hash: parsed.secret_hash,
+                secret: parsed.secret,
+                recipient_address: AddrKey::from_p2pkh_ecdsa(parsed.recipient_hash160)
+                    .to_address_string(self.network),
+                refund_address: AddrKey::from_p2pkh_ecdsa(parsed.refund_hash160)
+                    .to_address_string(self.network),
+            });
+        }
+
+        // 2. Check spent P2SH outputs for funded atomic swap contracts (confirmed regular txs).
+        if let Some(loc) = loc {
+            for (vout_usize, out) in tx.tx_out.iter().enumerate() {
+                let Some(Some((spend_txid, spend_vin))) = spent_outputs.get(vout_usize) else {
+                    continue;
+                };
+                if AddrKey::from_script(out.version, &out.pk_script, self.network).0
+                    != ScriptKind::P2sh
+                {
+                    continue;
+                }
+                if let std::collections::hash_map::Entry::Vacant(e) = tx_cache.entry(*spend_txid) {
+                    e.insert(self.read_tx(spend_txid)?);
+                }
+                let Some((spend_loc, spend_tx)) = tx_cache.get(spend_txid).and_then(|o| o.as_ref())
+                else {
+                    continue;
+                };
+                if spend_loc.tree != 0 || spend_loc.disapproved {
+                    continue;
+                }
+                let Some(spend_inp) = spend_tx.tx_in.get(*spend_vin as usize) else {
+                    continue;
+                };
+                let Some(parsed) = extract_swap_from_sig_script(&spend_inp.signature_script) else {
+                    continue;
+                };
+                let direction =
+                    block_time.and_then(|ft| infer_dex_swap_direction(parsed.lock_time, ft));
+                annotations.push(TxSwapAnnotation {
+                    role: TxSwapRole::Contract,
+                    status: parsed.status,
+                    vin: None,
+                    vout: Some(vout_usize as u32),
+                    contract_txid: *txid.as_bytes(),
+                    contract_vout: vout_usize as u32,
+                    spend_txid: *spend_txid.as_bytes(),
+                    spend_vin: *spend_vin,
+                    funding_height: Some(loc.height),
+                    funding_time: block_time,
+                    spend_height: Some(spend_loc.height),
+                    amount_atoms: u64::try_from(out.value).unwrap_or(0),
+                    direction,
+                    lock_time: parsed.lock_time,
+                    secret_hash: parsed.secret_hash,
+                    secret: parsed.secret,
+                    recipient_address: AddrKey::from_p2pkh_ecdsa(parsed.recipient_hash160)
+                        .to_address_string(self.network),
+                    refund_address: AddrKey::from_p2pkh_ecdsa(parsed.refund_hash160)
+                        .to_address_string(self.network),
+                });
+            }
+        }
+
+        Ok(annotations)
+    }
+
     /// Populates the additive StakeShuffle mixing tables (`mixed_utxos`, `mix_events`,
     /// `mix_daily`, `mix_undo`, and `meta["mixing_summary"]`) for an already-synced database
     /// without requiring a re-sync. Returns the number of blocks scanned (`0` when already
@@ -3554,6 +3967,37 @@ impl ChainStore {
             out.insert("mix_undo", rows);
         }
         {
+            let tbl = txn.open_table(SWAP_EVENTS)?;
+            let mut rows = Vec::new();
+            for item in tbl.iter()? {
+                let (k, v) = item?;
+                let (h, idx) = k.value();
+                let mut kb = Vec::with_capacity(8);
+                kb.extend_from_slice(&h.to_be_bytes());
+                kb.extend_from_slice(&idx.to_be_bytes());
+                rows.push((kb, v.value().to_vec()));
+            }
+            out.insert("swap_events", rows);
+        }
+        {
+            let tbl = txn.open_table(SWAP_DAILY)?;
+            let mut rows = Vec::new();
+            for item in tbl.iter()? {
+                let (k, v) = item?;
+                rows.push((k.value().to_be_bytes().to_vec(), v.value().to_vec()));
+            }
+            out.insert("swap_daily", rows);
+        }
+        {
+            let tbl = txn.open_table(SWAP_UNDO)?;
+            let mut rows = Vec::new();
+            for item in tbl.iter()? {
+                let (k, v) = item?;
+                rows.push((k.value().to_be_bytes().to_vec(), v.value().to_vec()));
+            }
+            out.insert("swap_undo", rows);
+        }
+        {
             let tbl = txn.open_table(DISAPPROVED_TX_LOCS)?;
             let mut rows = Vec::new();
             for item in tbl.iter()? {
@@ -3818,6 +4262,9 @@ struct BatchOverlay {
     mix_events: StagedTable<(u32, u32), MixEvent>,
     mix_daily: StagedTable<u32, DailyMixStats>,
     mix_undo: StagedTable<u32, BlockMixUndo>,
+    swap_events: StagedTable<(u32, u32), SwapEvent>,
+    swap_daily: StagedTable<u32, DailySwapStats>,
+    swap_undo: StagedTable<u32, BlockSwapUndo>,
     disapproved_tx_locs: StagedTable<([u8; 32], u32), TxLoc>,
 }
 
@@ -3903,6 +4350,9 @@ impl BatchOverlay {
         mix_events_tbl: &mut Table<(u32, u32), &[u8]>,
         mix_daily_tbl: &mut Table<u32, &[u8]>,
         mix_undo_tbl: &mut Table<u32, &[u8]>,
+        swap_events_tbl: &mut Table<(u32, u32), &[u8]>,
+        swap_daily_tbl: &mut Table<u32, &[u8]>,
+        swap_undo_tbl: &mut Table<u32, &[u8]>,
     ) -> Result<()> {
         let mut scratch = Vec::with_capacity(512);
         for (h, state) in self.blocks.entries {
@@ -4123,6 +4573,39 @@ impl BatchOverlay {
                 EntryState::Absent | EntryState::Clean(_) => {}
             }
         }
+        for (key, state) in self.swap_events.entries {
+            match state {
+                EntryState::FreshInsert(ev) | EntryState::DirtyUpdate(ev) => {
+                    swap_events_tbl.insert(key, encode_into(&ev, &mut scratch)?)?;
+                }
+                EntryState::DirtyDelete => {
+                    swap_events_tbl.remove(key)?;
+                }
+                EntryState::Absent | EntryState::Clean(_) => {}
+            }
+        }
+        for (day, state) in self.swap_daily.entries {
+            match state {
+                EntryState::FreshInsert(daily) | EntryState::DirtyUpdate(daily) => {
+                    swap_daily_tbl.insert(day, encode_into(&daily, &mut scratch)?)?;
+                }
+                EntryState::DirtyDelete => {
+                    swap_daily_tbl.remove(day)?;
+                }
+                EntryState::Absent | EntryState::Clean(_) => {}
+            }
+        }
+        for (h, state) in self.swap_undo.entries {
+            match state {
+                EntryState::FreshInsert(undo) | EntryState::DirtyUpdate(undo) => {
+                    swap_undo_tbl.insert(h, encode_into(&undo, &mut scratch)?)?;
+                }
+                EntryState::DirtyDelete => {
+                    swap_undo_tbl.remove(h)?;
+                }
+                EntryState::Absent | EntryState::Clean(_) => {}
+            }
+        }
         Ok(())
     }
 }
@@ -4202,11 +4685,13 @@ fn connect_regular_tree(
     treasury_active: bool,
     network: DcrNetwork,
     preseeded_sbss: Option<PreseededSbss>,
+    blocks_tbl: &Table<u32, &[u8]>,
     utxos_tbl: &Table<OutPointKey<'_>, &[u8]>,
     mixed_utxos_tbl: &Table<OutPointKey<'_>, (u64, u32, u8)>,
     mut mixing_ctx: Option<(&mut MixingSummary, bool)>,
+    swap_summary: &mut SwapSummary,
     overlay: &mut BatchOverlay,
-) -> Result<(TreeUndo, MixTreeUndo, u64, u64, u64)> {
+) -> Result<(TreeUndo, MixTreeUndo, Vec<SwapUndoEvent>, u64, u64, u64)> {
     const TREE: u8 = 0;
 
     let mut created_txids = Vec::with_capacity(block.transactions.len());
@@ -4214,6 +4699,7 @@ fn connect_regular_tree(
     let mut spent_utxos = Vec::new();
     let mut addr_deltas: BTreeMap<AddrKey, TreeAddrDelta> = BTreeMap::new();
     let mut mix_undo = MixTreeUndo::default();
+    let mut swap_undo_events = Vec::new();
 
     let mut non_cb_out_atoms = 0u64;
     let mut regular_fees_atoms = 0u64;
@@ -4268,6 +4754,54 @@ fn connect_regular_tree(
                         entry.sp_atoms = entry.sp_atoms.saturating_add(utxo.value_atoms);
                         entry.spent_utxos = entry.spent_utxos.saturating_add(1);
                         *tx_addr_net.entry(ak).or_insert(0) -= utxo.value_atoms as i64;
+                    }
+                    if height > 0
+                        && utxo.script_kind == ScriptKind::P2sh
+                        && inp.signature_script.len() >= MIN_SWAP_SIG_SCRIPT_LEN
+                        && let Some(parsed) = extract_swap_from_sig_script(&inp.signature_script)
+                    {
+                        let funding_time = if utxo.height == height {
+                            block.header.timestamp
+                        } else {
+                            overlay
+                                .blocks
+                                .get(utxo.height, |h| {
+                                    blocks_tbl.get(h)?.map(|v| decode(v.value())).transpose()
+                                })?
+                                .map_or(0, |m| m.time)
+                        };
+                        let direction = infer_dex_swap_direction(parsed.lock_time, funding_time);
+                        let event_idx = swap_undo_events.len() as u32;
+                        let ev = SwapEvent {
+                            height,
+                            event_idx,
+                            time: block.header.timestamp,
+                            txid: txid_bytes,
+                            spend_vin: vin_usize as u32,
+                            contract_txid: prev_txid,
+                            contract_vout: prev_vout,
+                            funding_height: utxo.height,
+                            funding_time,
+                            amount_atoms: utxo.value_atoms,
+                            status: parsed.status,
+                            direction,
+                            lock_time: parsed.lock_time,
+                            secret_hash: parsed.secret_hash,
+                        };
+                        overlay.swap_events.insert_fresh((height, event_idx), ev);
+                        apply_swap_event_add(
+                            swap_summary,
+                            height,
+                            parsed.status,
+                            direction,
+                            utxo.value_atoms,
+                        );
+                        swap_undo_events.push(SwapUndoEvent {
+                            event_idx,
+                            status: parsed.status,
+                            direction,
+                            amount_atoms: utxo.value_atoms,
+                        });
                     }
                     spent_utxos.push((prev_txid, prev_vout, utxo));
                     if let Some((ref mut mix_sum, has_db_mixed)) = mixing_ctx
@@ -4490,6 +5024,7 @@ fn connect_regular_tree(
     Ok((
         undo,
         mix_undo,
+        swap_undo_events,
         non_cb_out_atoms,
         regular_fees_atoms,
         pow_subsidy_atoms,
@@ -5083,6 +5618,173 @@ fn refresh_mix_height_bounds(
     Ok(())
 }
 
+fn apply_swap_event_add(
+    summary: &mut SwapSummary,
+    height: u32,
+    status: SwapStatus,
+    direction: Option<SwapDirection>,
+    amount_atoms: u64,
+) {
+    match status {
+        SwapStatus::Redeemed => {
+            summary.total_redeem_count = summary.total_redeem_count.saturating_add(1);
+            summary.total_redeem_atoms = summary.total_redeem_atoms.saturating_add(amount_atoms);
+            match direction {
+                Some(SwapDirection::Buy) => {
+                    summary.total_buy_count = summary.total_buy_count.saturating_add(1);
+                    summary.total_buy_atoms = summary.total_buy_atoms.saturating_add(amount_atoms);
+                }
+                Some(SwapDirection::Sell) => {
+                    summary.total_sell_count = summary.total_sell_count.saturating_add(1);
+                    summary.total_sell_atoms =
+                        summary.total_sell_atoms.saturating_add(amount_atoms);
+                }
+                None => {}
+            }
+        }
+        SwapStatus::Refunded => {
+            summary.total_refund_count = summary.total_refund_count.saturating_add(1);
+            summary.total_refund_atoms = summary.total_refund_atoms.saturating_add(amount_atoms);
+        }
+    }
+    if summary.first_swap_height.is_none_or(|h| height < h) {
+        summary.first_swap_height = Some(height);
+    }
+    if summary.last_swap_height.is_none_or(|h| height > h) {
+        summary.last_swap_height = Some(height);
+    }
+}
+
+fn apply_swap_event_remove(
+    summary: &mut SwapSummary,
+    status: SwapStatus,
+    direction: Option<SwapDirection>,
+    amount_atoms: u64,
+) {
+    match status {
+        SwapStatus::Redeemed => {
+            summary.total_redeem_count = summary.total_redeem_count.saturating_sub(1);
+            summary.total_redeem_atoms = summary.total_redeem_atoms.saturating_sub(amount_atoms);
+            match direction {
+                Some(SwapDirection::Buy) => {
+                    summary.total_buy_count = summary.total_buy_count.saturating_sub(1);
+                    summary.total_buy_atoms = summary.total_buy_atoms.saturating_sub(amount_atoms);
+                }
+                Some(SwapDirection::Sell) => {
+                    summary.total_sell_count = summary.total_sell_count.saturating_sub(1);
+                    summary.total_sell_atoms =
+                        summary.total_sell_atoms.saturating_sub(amount_atoms);
+                }
+                None => {}
+            }
+        }
+        SwapStatus::Refunded => {
+            summary.total_refund_count = summary.total_refund_count.saturating_sub(1);
+            summary.total_refund_atoms = summary.total_refund_atoms.saturating_sub(amount_atoms);
+        }
+    }
+}
+
+fn apply_daily_swap_event_add(
+    daily: &mut DailySwapStats,
+    status: SwapStatus,
+    direction: Option<SwapDirection>,
+    amount_atoms: u64,
+) {
+    match status {
+        SwapStatus::Redeemed => {
+            daily.redeem_count = daily.redeem_count.saturating_add(1);
+            daily.redeem_atoms = daily.redeem_atoms.saturating_add(amount_atoms);
+            match direction {
+                Some(SwapDirection::Buy) => {
+                    daily.buy_count = daily.buy_count.saturating_add(1);
+                    daily.buy_atoms = daily.buy_atoms.saturating_add(amount_atoms);
+                }
+                Some(SwapDirection::Sell) => {
+                    daily.sell_count = daily.sell_count.saturating_add(1);
+                    daily.sell_atoms = daily.sell_atoms.saturating_add(amount_atoms);
+                }
+                None => {}
+            }
+        }
+        SwapStatus::Refunded => {
+            daily.refund_count = daily.refund_count.saturating_add(1);
+            daily.refund_atoms = daily.refund_atoms.saturating_add(amount_atoms);
+        }
+    }
+}
+
+fn apply_daily_swap_event_remove(
+    daily: &mut DailySwapStats,
+    status: SwapStatus,
+    direction: Option<SwapDirection>,
+    amount_atoms: u64,
+) {
+    match status {
+        SwapStatus::Redeemed => {
+            daily.redeem_count = daily.redeem_count.saturating_sub(1);
+            daily.redeem_atoms = daily.redeem_atoms.saturating_sub(amount_atoms);
+            match direction {
+                Some(SwapDirection::Buy) => {
+                    daily.buy_count = daily.buy_count.saturating_sub(1);
+                    daily.buy_atoms = daily.buy_atoms.saturating_sub(amount_atoms);
+                }
+                Some(SwapDirection::Sell) => {
+                    daily.sell_count = daily.sell_count.saturating_sub(1);
+                    daily.sell_atoms = daily.sell_atoms.saturating_sub(amount_atoms);
+                }
+                None => {}
+            }
+        }
+        SwapStatus::Refunded => {
+            daily.refund_count = daily.refund_count.saturating_sub(1);
+            daily.refund_atoms = daily.refund_atoms.saturating_sub(amount_atoms);
+        }
+    }
+}
+
+fn undo_swap_block_events(
+    height: u32,
+    undo: &BlockSwapUndo,
+    swap_daily_tbl: &Table<u32, &[u8]>,
+    overlay: &mut BatchOverlay,
+    swap_summary: &mut SwapSummary,
+) -> Result<()> {
+    for ev in &undo.events {
+        overlay.swap_events.remove_blind((height, ev.event_idx));
+        apply_swap_event_remove(swap_summary, ev.status, ev.direction, ev.amount_atoms);
+    }
+    let existing_day = overlay
+        .swap_daily
+        .get(undo.day, |d| {
+            swap_daily_tbl
+                .get(d)?
+                .map(|v| decode(v.value()))
+                .transpose()
+        })?
+        .copied();
+    if let Some(mut daily) = existing_day {
+        for ev in &undo.events {
+            apply_daily_swap_event_remove(&mut daily, ev.status, ev.direction, ev.amount_atoms);
+        }
+        if daily.is_empty() {
+            overlay.swap_daily.remove_blind(undo.day);
+        } else {
+            overlay.swap_daily.insert_any(undo.day, daily);
+        }
+    }
+    Ok(())
+}
+
+fn refresh_swap_height_bounds(
+    swap_summary: &mut SwapSummary,
+    swap_events_tbl: &Table<(u32, u32), &[u8]>,
+) -> Result<()> {
+    swap_summary.first_swap_height = swap_events_tbl.first()?.map(|(k, _)| k.value().0);
+    swap_summary.last_swap_height = swap_events_tbl.last()?.map(|(k, _)| k.value().0);
+    Ok(())
+}
+
 fn record_addr_deltas(
     deltas: BTreeMap<AddrKey, TreeAddrDelta>,
     overlay: &mut BatchOverlay,
@@ -5446,6 +6148,9 @@ mod sbss_tests {
                         let mut mix_events_tbl = txn.open_table(MIX_EVENTS).unwrap();
                         let mut mix_daily_tbl = txn.open_table(MIX_DAILY).unwrap();
                         let mut mix_undo_tbl = txn.open_table(MIX_UNDO).unwrap();
+                        let mut swap_events_tbl = txn.open_table(SWAP_EVENTS).unwrap();
+                        let mut swap_daily_tbl = txn.open_table(SWAP_DAILY).unwrap();
+                        let mut swap_undo_tbl = txn.open_table(SWAP_UNDO).unwrap();
                         let mut overlay = BatchOverlay::default();
 
                         let pre_a = preseed_sbss_output_for_txid(
@@ -5470,16 +6175,19 @@ mod sbss_tests {
                             &mut overlay,
                         )
                         .unwrap();
-                        let (reg_a, _, _, _, _) = connect_regular_tree(
+                        let mut dummy_swaps = SwapSummary::default();
+                        let (reg_a, _, _, _, _, _) = connect_regular_tree(
                             1_106_817,
                             &blk_a,
                             &[reg_txid_a],
                             true,
                             DcrNetwork::Mainnet,
                             pre_a,
+                            &blocks_tbl,
                             &utxos_tbl,
                             &mixed_utxos_tbl,
                             None,
+                            &mut dummy_swaps,
                             &mut overlay,
                         )
                         .unwrap();
@@ -5503,6 +6211,9 @@ mod sbss_tests {
                                 &mut mix_events_tbl,
                                 &mut mix_daily_tbl,
                                 &mut mix_undo_tbl,
+                                &mut swap_events_tbl,
+                                &mut swap_daily_tbl,
+                                &mut swap_undo_tbl,
                             )
                             .unwrap();
                         (stake_a.undo, reg_a)
@@ -5540,6 +6251,9 @@ mod sbss_tests {
                         let mut mix_events_tbl = txn.open_table(MIX_EVENTS).unwrap();
                         let mut mix_daily_tbl = txn.open_table(MIX_DAILY).unwrap();
                         let mut mix_undo_tbl = txn.open_table(MIX_UNDO).unwrap();
+                        let mut swap_events_tbl = txn.open_table(SWAP_EVENTS).unwrap();
+                        let mut swap_daily_tbl = txn.open_table(SWAP_DAILY).unwrap();
+                        let mut swap_undo_tbl = txn.open_table(SWAP_UNDO).unwrap();
                         let mut overlay = BatchOverlay::default();
 
                         let pre_b = preseed_sbss_output_for_txid(
@@ -5564,16 +6278,19 @@ mod sbss_tests {
                             &mut overlay,
                         )
                         .unwrap();
-                        let (reg_b, _, _, _, _) = connect_regular_tree(
+                        let mut dummy_swaps = SwapSummary::default();
+                        let (reg_b, _, _, _, _, _) = connect_regular_tree(
                             1_106_831,
                             &blk_b,
                             &[cb_txid_b, reg_txid_b],
                             true,
                             DcrNetwork::Mainnet,
                             pre_b,
+                            &blocks_tbl,
                             &utxos_tbl,
                             &mixed_utxos_tbl,
                             None,
+                            &mut dummy_swaps,
                             &mut overlay,
                         )
                         .unwrap();
@@ -5597,6 +6314,9 @@ mod sbss_tests {
                                 &mut mix_events_tbl,
                                 &mut mix_daily_tbl,
                                 &mut mix_undo_tbl,
+                                &mut swap_events_tbl,
+                                &mut swap_daily_tbl,
+                                &mut swap_undo_tbl,
                             )
                             .unwrap();
                         (stake_b.undo, reg_b)
@@ -5627,6 +6347,9 @@ mod sbss_tests {
                     let mut mix_events_tbl = txn.open_table(MIX_EVENTS).unwrap();
                     let mut mix_daily_tbl = txn.open_table(MIX_DAILY).unwrap();
                     let mut mix_undo_tbl = txn.open_table(MIX_UNDO).unwrap();
+                    let mut swap_events_tbl = txn.open_table(SWAP_EVENTS).unwrap();
+                    let mut swap_daily_tbl = txn.open_table(SWAP_DAILY).unwrap();
+                    let mut swap_undo_tbl = txn.open_table(SWAP_UNDO).unwrap();
                     let mut overlay = BatchOverlay::default();
 
                     let pre_a = preseed_sbss_output_for_txid(
@@ -5651,16 +6374,19 @@ mod sbss_tests {
                         &mut overlay,
                     )
                     .unwrap();
-                    let (reg_a, _, _, _, _) = connect_regular_tree(
+                    let mut dummy_swaps = SwapSummary::default();
+                    let (reg_a, _, _, _, _, _) = connect_regular_tree(
                         1_106_817,
                         &blk_a,
                         &[reg_txid_a],
                         true,
                         DcrNetwork::Mainnet,
                         pre_a,
+                        &blocks_tbl,
                         &utxos_tbl,
                         &mixed_utxos_tbl,
                         None,
+                        &mut dummy_swaps,
                         &mut overlay,
                     )
                     .unwrap();
@@ -5703,16 +6429,18 @@ mod sbss_tests {
                         &mut overlay,
                     )
                     .unwrap();
-                    let (reg_b, _, _, _, _) = connect_regular_tree(
+                    let (reg_b, _, _, _, _, _) = connect_regular_tree(
                         1_106_831,
                         &blk_b,
                         &[cb_txid_b, reg_txid_b],
                         true,
                         DcrNetwork::Mainnet,
                         pre_b,
+                        &blocks_tbl,
                         &utxos_tbl,
                         &mixed_utxos_tbl,
                         None,
+                        &mut dummy_swaps,
                         &mut overlay,
                     )
                     .unwrap();
@@ -5737,6 +6465,9 @@ mod sbss_tests {
                             &mut mix_events_tbl,
                             &mut mix_daily_tbl,
                             &mut mix_undo_tbl,
+                            &mut swap_events_tbl,
+                            &mut swap_daily_tbl,
+                            &mut swap_undo_tbl,
                         )
                         .unwrap();
                     (stake_a.undo, reg_a, stake_b.undo, reg_b)
@@ -5783,6 +6514,9 @@ mod sbss_tests {
                     let mut mix_events_tbl = txn.open_table(MIX_EVENTS).unwrap();
                     let mut mix_daily_tbl = txn.open_table(MIX_DAILY).unwrap();
                     let mut mix_undo_tbl = txn.open_table(MIX_UNDO).unwrap();
+                    let mut swap_events_tbl = txn.open_table(SWAP_EVENTS).unwrap();
+                    let mut swap_daily_tbl = txn.open_table(SWAP_DAILY).unwrap();
+                    let mut swap_undo_tbl = txn.open_table(SWAP_UNDO).unwrap();
                     let mut overlay = BatchOverlay::default();
 
                     undo_tree_changes(1_106_831, &reg_undo_b, false, &tx_loc_tbl, &mut overlay)
@@ -5809,6 +6543,9 @@ mod sbss_tests {
                             &mut mix_events_tbl,
                             &mut mix_daily_tbl,
                             &mut mix_undo_tbl,
+                            &mut swap_events_tbl,
+                            &mut swap_daily_tbl,
+                            &mut swap_undo_tbl,
                         )
                         .unwrap();
                 }
@@ -5843,6 +6580,9 @@ mod sbss_tests {
                     let mut mix_events_tbl = txn.open_table(MIX_EVENTS).unwrap();
                     let mut mix_daily_tbl = txn.open_table(MIX_DAILY).unwrap();
                     let mut mix_undo_tbl = txn.open_table(MIX_UNDO).unwrap();
+                    let mut swap_events_tbl = txn.open_table(SWAP_EVENTS).unwrap();
+                    let mut swap_daily_tbl = txn.open_table(SWAP_DAILY).unwrap();
+                    let mut swap_undo_tbl = txn.open_table(SWAP_UNDO).unwrap();
                     let mut overlay = BatchOverlay::default();
 
                     undo_tree_changes(1_106_817, &reg_undo_a, false, &tx_loc_tbl, &mut overlay)
@@ -5869,6 +6609,9 @@ mod sbss_tests {
                             &mut mix_events_tbl,
                             &mut mix_daily_tbl,
                             &mut mix_undo_tbl,
+                            &mut swap_events_tbl,
+                            &mut swap_daily_tbl,
+                            &mut swap_undo_tbl,
                         )
                         .unwrap();
                 }

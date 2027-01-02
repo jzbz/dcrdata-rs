@@ -294,7 +294,7 @@ async fn main() {
 
     if matches!(cli.command, Command::Status) {
         match ChainStore::read_status_read_only(&cli.data_dir) {
-            Ok((s, mix_backfilled, mix)) => {
+            Ok((s, mix_backfilled, mix, swaps)) => {
                 let crawled_count = if cli.data_dir.join("crawler.redb").is_file() {
                     CrawlerStore::node_count_read_only(&cli.data_dir).unwrap_or(0)
                 } else {
@@ -344,6 +344,13 @@ async fn main() {
                         mix.total_mixed_split_txs
                     );
                 }
+                println!(
+                    "swaps:          redeemed={} DCR ({}) refunded={} DCR ({})",
+                    fmt_dcr(swaps.total_redeem_atoms),
+                    swaps.total_redeem_count,
+                    fmt_dcr(swaps.total_refund_atoms),
+                    swaps.total_refund_count
+                );
                 println!("crawled_nodes:  {crawled_count}");
             }
             Err(e) => {

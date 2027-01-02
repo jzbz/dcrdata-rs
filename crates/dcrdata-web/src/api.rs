@@ -13,8 +13,8 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use base64::Engine as _;
 use dcrdata_db::{
-    AddrKey, CSPP_DENOM_EXPONENTS, CSPP_DENOMINATIONS, TxKind, classify_mix_tx,
-    classify_standalone_tx,
+    AddrKey, CSPP_DENOM_EXPONENTS, CSPP_DENOMINATIONS, MIN_SWAP_SIG_SCRIPT_LEN, SwapDirection,
+    TxKind, TxSwapAnnotation, classify_mix_tx, classify_standalone_tx,
 };
 use dcroxide_chainhash::{Hash, hash_b};
 use dcroxide_dcrec::secp256k1::ecdsa;
@@ -92,6 +92,7 @@ pub async fn api_index(State(state): State<AppState>) -> Response {
             { "method": "GET",  "path": "/api/v1/mempool",              "description": "Live mempool snapshot" },
             { "method": "GET",  "path": "/api/v1/staking",              "description": "Live ticket price, pool size, and PoS staking totals" },
             { "method": "GET",  "path": "/api/v1/privacy",              "description": "StakeShuffle / CoinShuffle++ live anonymity set, mixed tickets, denominations, daily series, and recent mix transactions" },
+            { "method": "GET",  "path": "/api/v1/swaps",                "query": "from=<height>&limit=<1..200>", "description": "On-chain atomic swap summary, UTC daily volume and DCRDEX buy/sell breakdown, and paginated recent swap spends" },
             { "method": "GET",  "path": "/api/v1/treasury",             "description": "Decentralized treasury balance, totals, and recent TAdd/TSpend events" },
             { "method": "GET",  "path": "/api/v1/agendas",              "description": "On-chain consensus deployment agendas and SSGen vote tallies" },
             { "method": "GET",  "path": "/api/v1/charts",               "description": "Daily chain statistics time series" },
@@ -161,10 +162,11 @@ pub async fn api_price(State(state): State<AppState>) -> Response {
 /// `GET /api/v1/status` — returns chain, staking, treasury, mempool, and network-map health summary.
 pub async fn api_status(State(state): State<AppState>) -> Response {
     let store = Arc::clone(&state.store);
-    let (summary, mix) = tokio::task::spawn_blocking(move || {
+    let (summary, mix, swaps) = tokio::task::spawn_blocking(move || {
         (
             store.chain_summary().unwrap_or_default(),
             store.mixing_summary().unwrap_or_default(),
+            store.swap_summary().unwrap_or_default(),
         )
     })
     .await
@@ -199,6 +201,12 @@ pub async fn api_status(State(state): State<AppState>) -> Response {
             "mixed_ticket_count": mix.mixed_ticket_count,
             "total_mix_txs": mix.total_mix_txs,
             "total_mixed_split_txs": mix.total_mixed_split_txs,
+            "swap_redeem_count": swaps.total_redeem_count,
+            "swap_redeem_atoms": swaps.total_redeem_atoms,
+            "swap_redeem_dcr": fmt_dcr(swaps.total_redeem_atoms),
+            "swap_refund_count": swaps.total_refund_count,
+            "swap_refund_atoms": swaps.total_refund_atoms,
+            "swap_refund_dcr": fmt_dcr(swaps.total_refund_atoms),
             "ticket_price_atoms": summary.current_sbits,
             "ticket_price_dcr": fmt_dcr(summary.current_sbits),
             "ticket_pool_size": summary.current_pool_size,
@@ -352,6 +360,31 @@ pub async fn api_block(State(state): State<AppState>, Path(id): Path<String>) ->
     .into_response()
 }
 
+fn swap_annotation_json(ann: &TxSwapAnnotation) -> serde_json::Value {
+    json!({
+        "role": ann.role.api_name(),
+        "role_label": ann.role.label(),
+        "status": ann.status.api_name(),
+        "vin": ann.vin,
+        "vout": ann.vout,
+        "contract_txid": Hash(ann.contract_txid).to_string(),
+        "contract_vout": ann.contract_vout,
+        "spend_txid": Hash(ann.spend_txid).to_string(),
+        "spend_vin": ann.spend_vin,
+        "funding_height": ann.funding_height,
+        "funding_time": ann.funding_time,
+        "spend_height": ann.spend_height,
+        "amount_atoms": ann.amount_atoms,
+        "amount_dcr": fmt_dcr(ann.amount_atoms),
+        "direction": ann.direction.map(SwapDirection::api_name),
+        "lock_time": ann.lock_time,
+        "secret_hash": hex::encode(ann.secret_hash),
+        "secret": ann.secret.as_deref().map(hex::encode),
+        "recipient_address": ann.recipient_address,
+        "refund_address": ann.refund_address,
+    })
+}
+
 /// `GET /api/v1/tx/{txid}`
 pub async fn api_tx(State(state): State<AppState>, Path(txid_str): Path<String>) -> Response {
     let Some(txid) = parse_exact_hash(&txid_str) else {
@@ -363,15 +396,23 @@ pub async fn api_tx(State(state): State<AppState>, Path(txid_str): Path<String>)
     };
 
     let store_bg = Arc::clone(&state.store);
-    if let Ok(Ok(Some((loc, tx, sbits)))) = tokio::task::spawn_blocking(move || {
+    if let Ok(Ok(Some((loc, tx, sbits, swaps)))) = tokio::task::spawn_blocking(move || {
         store_bg.read_tx(&txid).map(|opt| {
             opt.map(|(loc, tx)| {
-                let sbits = store_bg
-                    .get_block_meta(loc.height)
-                    .ok()
-                    .flatten()
-                    .map_or(0, |m| m.sbits);
-                (loc, tx, sbits)
+                let bmeta = store_bg.get_block_meta(loc.height).ok().flatten();
+                let sbits = bmeta.as_ref().map_or(0, |m| m.sbits);
+                let btime = bmeta.as_ref().map(|m| m.time);
+                let spent_outputs = if loc.tree == 0 && !loc.disapproved {
+                    store_bg
+                        .get_spent_by_outputs(&txid, tx.tx_out.len() as u32)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let swaps = store_bg
+                    .inspect_tx_swaps(&txid, &tx, Some(&loc), btime, &spent_outputs)
+                    .unwrap_or_default();
+                (loc, tx, sbits, swaps)
             })
         })
     })
@@ -397,6 +438,7 @@ pub async fn api_tx(State(state): State<AppState>, Path(txid_str): Path<String>)
                     "mixed_volume_dcr": fmt_dcr(m.mixed_volume_atoms()),
                 })
             });
+        let swaps_json: Vec<_> = swaps.iter().map(swap_annotation_json).collect();
         return Json(json!({
             "txid": txid.to_string(),
             "confirmed": !loc.disapproved,
@@ -417,6 +459,7 @@ pub async fn api_tx(State(state): State<AppState>, Path(txid_str): Path<String>)
             "vout_count": tx.tx_out.len(),
             "vote": vote_meta,
             "mixing": mixing_meta,
+            "swaps": swaps_json,
         }))
         .into_response();
     }
@@ -433,6 +476,28 @@ pub async fn api_tx(State(state): State<AppState>, Path(txid_str): Path<String>)
                 "mixed_volume_dcr": fmt_dcr(m.mixed_volume_atoms()),
             })
         });
+        let has_candidate_swap_in = entry.tx_kind == TxKind::Regular
+            && entry
+                .tx
+                .tx_in
+                .iter()
+                .any(|inp| inp.signature_script.len() >= MIN_SWAP_SIG_SCRIPT_LEN);
+        let swaps_json: Vec<_> = if has_candidate_swap_in {
+            let store_bg = Arc::clone(&state.store);
+            let tx_clone = entry.tx.clone();
+            tokio::task::spawn_blocking(move || {
+                store_bg
+                    .inspect_tx_swaps(&txid, &tx_clone, None, None, &[])
+                    .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(swap_annotation_json)
+            .collect()
+        } else {
+            Vec::new()
+        };
         return Json(json!({
             "txid": txid.to_string(),
             "confirmed": false,
@@ -449,6 +514,7 @@ pub async fn api_tx(State(state): State<AppState>, Path(txid_str): Path<String>)
             "vin_count": entry.tx.tx_in.len(),
             "vout_count": entry.tx.tx_out.len(),
             "mixing": mixing_meta,
+            "swaps": swaps_json,
         }))
         .into_response();
     }
@@ -655,6 +721,95 @@ pub async fn api_privacy(State(state): State<AppState>) -> Response {
         "denominations": denominations,
         "recent_events": recent_events,
         "daily": daily,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct ApiSwapsQuery {
+    from: Option<u32>,
+    limit: Option<u32>,
+}
+
+/// `GET /api/v1/swaps`
+pub async fn api_swaps(State(state): State<AppState>, Query(q): Query<ApiSwapsQuery>) -> Response {
+    let limit = q.limit.unwrap_or(50).clamp(1, 200) as usize;
+    let from_height = q.from;
+    let store = Arc::clone(&state.store);
+    let (chain_summary, swaps, daily_raw, recent_raw) = tokio::task::spawn_blocking(move || {
+        let chain_summary = store.chain_summary().unwrap_or_default();
+        let swaps = store.swap_summary().unwrap_or_default();
+        let daily = store.list_daily_swap_stats_arc().unwrap_or_default();
+        let recent = store
+            .list_swap_events(from_height, limit)
+            .unwrap_or_default();
+        (chain_summary, swaps, daily, recent)
+    })
+    .await
+    .unwrap_or_default();
+
+    let daily: Vec<_> = daily_raw
+        .iter()
+        .map(|(day, d)| {
+            json!({
+                "day": day,
+                "redeem_count": d.redeem_count,
+                "redeem_atoms": d.redeem_atoms,
+                "redeem_dcr": fmt_dcr(d.redeem_atoms),
+                "refund_count": d.refund_count,
+                "refund_atoms": d.refund_atoms,
+                "refund_dcr": fmt_dcr(d.refund_atoms),
+                "buy_count": d.buy_count,
+                "buy_atoms": d.buy_atoms,
+                "sell_count": d.sell_count,
+                "sell_atoms": d.sell_atoms,
+            })
+        })
+        .collect();
+
+    let recent: Vec<_> = recent_raw
+        .into_iter()
+        .map(|ev| {
+            json!({
+                "height": ev.height,
+                "event_idx": ev.event_idx,
+                "time": ev.time,
+                "txid": Hash(ev.txid).to_string(),
+                "spend_vin": ev.spend_vin,
+                "contract_txid": Hash(ev.contract_txid).to_string(),
+                "contract_vout": ev.contract_vout,
+                "funding_height": ev.funding_height,
+                "funding_time": ev.funding_time,
+                "amount_atoms": ev.amount_atoms,
+                "amount_dcr": fmt_dcr(ev.amount_atoms),
+                "status": ev.status.api_name(),
+                "direction": ev.direction.map(SwapDirection::api_name),
+                "lock_time": ev.lock_time,
+                "secret_hash": hex::encode(ev.secret_hash),
+            })
+        })
+        .collect();
+
+    Json(json!({
+        "indexed_height": chain_summary.indexed_height,
+        "summary": {
+            "total_redeem_count": swaps.total_redeem_count,
+            "total_redeem_atoms": swaps.total_redeem_atoms,
+            "total_redeem_dcr": fmt_dcr(swaps.total_redeem_atoms),
+            "total_refund_count": swaps.total_refund_count,
+            "total_refund_atoms": swaps.total_refund_atoms,
+            "total_refund_dcr": fmt_dcr(swaps.total_refund_atoms),
+            "total_buy_count": swaps.total_buy_count,
+            "total_buy_atoms": swaps.total_buy_atoms,
+            "total_buy_dcr": fmt_dcr(swaps.total_buy_atoms),
+            "total_sell_count": swaps.total_sell_count,
+            "total_sell_atoms": swaps.total_sell_atoms,
+            "total_sell_dcr": fmt_dcr(swaps.total_sell_atoms),
+            "first_swap_height": swaps.first_swap_height,
+            "last_swap_height": swaps.last_swap_height,
+        },
+        "daily": daily,
+        "recent": recent,
     }))
     .into_response()
 }

@@ -14,12 +14,15 @@ pub use error::{DbError, Result};
 pub use network::DcrNetwork;
 pub use types::{
     AddrKey, AddrTotals, AddrUndoDelta, AgendaChoiceTally, AgendaSummary, BlockBlobPtr,
-    BlockHeaderInfo, BlockMeta, BlockMixUndo, BlockUndo, CSPP_DENOM_EXPONENTS, CSPP_DENOMINATIONS,
-    ChainSummary, CrawledNode, DailyMixStats, DailyStats, GeoRecord, HeaderMeta,
-    MIX_UTXO_FLAG_STAKE_TREE, MIX_UTXO_FLAG_TICKET, MixEvent, MixTreeUndo, MixTxInfo, MixTxKind,
-    MixingSummary, PowEra, ResolvedAddrUtxo, SOLO_TICKET_MIX_FEE, ScriptKind, TreasuryEvent,
-    TreasuryEventKind, TreeUndo, TxKind, TxLoc, UtxoEntry, classify_mix_tx, classify_standalone_tx,
-    classify_tx, cspp_denom_index, is_mix_tx, is_mixed_split_tx,
+    BlockHeaderInfo, BlockMeta, BlockMixUndo, BlockSwapUndo, BlockUndo, CSPP_DENOM_EXPONENTS,
+    CSPP_DENOMINATIONS, ChainSummary, CrawledNode, DEX_BUY_MAX_LOCKTIME_SECS,
+    DEX_SELL_MAX_LOCKTIME_SECS, DailyMixStats, DailyStats, DailySwapStats, GeoRecord, HeaderMeta,
+    MIN_SWAP_SIG_SCRIPT_LEN, MIX_UTXO_FLAG_STAKE_TREE, MIX_UTXO_FLAG_TICKET, MixEvent, MixTreeUndo,
+    MixTxInfo, MixTxKind, MixingSummary, ParsedSwapSpend, PowEra, ResolvedAddrUtxo,
+    SOLO_TICKET_MIX_FEE, ScriptKind, SwapDirection, SwapEvent, SwapStatus, SwapSummary,
+    SwapUndoEvent, TreasuryEvent, TreasuryEventKind, TreeUndo, TxKind, TxLoc, TxSwapAnnotation,
+    TxSwapRole, UtxoEntry, classify_mix_tx, classify_standalone_tx, classify_tx, cspp_denom_index,
+    extract_swap_from_sig_script, infer_dex_swap_direction, is_mix_tx, is_mixed_split_tx,
 };
 
 use std::path::Path;
@@ -2134,7 +2137,7 @@ mod tests {
         let orphan_seg = dir.path().join("blocks").join("blk00001.dat");
         std::fs::write(&orphan_seg, b"keep me").unwrap();
 
-        let (summary, _, _) = ChainStore::read_status_read_only(dir.path()).unwrap();
+        let (summary, _, _, _) = ChainStore::read_status_read_only(dir.path()).unwrap();
         assert_eq!(summary.indexed_height, Some(1));
         assert!(
             !spv_path.exists(),
@@ -2358,5 +2361,563 @@ mod tests {
                 .contains("unsupported chain.redb schema version 1 (expected 2)"),
             "unexpected status error: {status_err}"
         );
+    }
+
+    fn build_swap_contract(
+        secret_hash: [u8; 32],
+        recipient_h: [u8; 20],
+        refund_h: [u8; 20],
+        lock_time: i64,
+    ) -> Vec<u8> {
+        use dcroxide_txscript::{
+            OP_CHECKLOCKTIMEVERIFY, OP_DROP, OP_ELSE, OP_ENDIF, OP_IF, OP_SHA256, OP_SIZE,
+        };
+        ScriptBuilder::new()
+            .add_op(OP_IF)
+            .add_op(OP_SIZE)
+            .add_int64(32)
+            .add_op(OP_EQUALVERIFY)
+            .add_op(OP_SHA256)
+            .add_data(&secret_hash)
+            .add_op(OP_EQUALVERIFY)
+            .add_op(OP_DUP)
+            .add_op(OP_HASH160)
+            .add_data(&recipient_h)
+            .add_op(OP_ELSE)
+            .add_int64(lock_time)
+            .add_op(OP_CHECKLOCKTIMEVERIFY)
+            .add_op(OP_DROP)
+            .add_op(OP_DUP)
+            .add_op(OP_HASH160)
+            .add_data(&refund_h)
+            .add_op(OP_ENDIF)
+            .add_op(OP_EQUALVERIFY)
+            .add_op(OP_CHECKSIG)
+            .script()
+            .unwrap()
+    }
+
+    fn p2sh_script_for(redeem_script: &[u8]) -> Vec<u8> {
+        use dcroxide_txscript::OP_EQUAL;
+        use dcroxide_txscript::stdaddr::hash160;
+        let h = hash160(redeem_script);
+        let mut s = Vec::with_capacity(23);
+        s.push(OP_HASH160);
+        s.push(OP_DATA_20);
+        s.extend_from_slice(&h);
+        s.push(OP_EQUAL);
+        s
+    }
+
+    fn swap_redeem_sig_script(secret: &[u8], contract: &[u8]) -> Vec<u8> {
+        use dcroxide_txscript::OP_1;
+        ScriptBuilder::new()
+            .add_data(&[0x30u8; 72])
+            .add_data(&[0x02u8; 33])
+            .add_data(secret)
+            .add_op(OP_1)
+            .add_data(contract)
+            .script()
+            .unwrap()
+    }
+
+    fn swap_refund_sig_script(contract: &[u8]) -> Vec<u8> {
+        ScriptBuilder::new()
+            .add_data(&[0x30u8; 72])
+            .add_data(&[0x02u8; 33])
+            .add_op(OP_0)
+            .add_data(contract)
+            .script()
+            .unwrap()
+    }
+
+    #[test]
+    fn atomic_swap_lifecycle_multi_input_direction_disapproval_rollback_and_batch_parity() {
+        let net = DcrNetwork::Simnet;
+        let genesis = net.params().genesis_block.clone();
+        let alice = [0x11; 20];
+        let bob = [0x22; 20];
+        let carol = [0x33; 20];
+
+        let dir_single = tempdir().unwrap();
+        let dir_batch = tempdir().unwrap();
+        let store = ChainStore::open(dir_single.path(), net, 16 * 1024 * 1024).unwrap();
+        let store_batch = ChainStore::open(dir_batch.path(), net, 16 * 1024 * 1024).unwrap();
+
+        let t1: u32 = 1_700_000_000; // Day 1
+        let t2: u32 = 1_700_000_300; // Day 1 (funding block)
+        let t3: u32 = 1_700_001_000; // Day 1 (multi-input redeem block)
+        let t4: u32 = 1_700_086_400; // Day 2 (refund + unknown-direction redeem)
+        let t5: u32 = 1_700_086_700; // Day 2 (same-block contract + redeem, later disapproved)
+        let t6: u32 = 1_700_087_000; // Day 2 (disapproves block 5)
+        let day1 = t1 / 86_400;
+        let day2 = t4 / 86_400;
+        assert_ne!(day1, day2);
+
+        // Block 1: fund Alice with 500 DCR.
+        let cb1 = make_coinbase(1, p2pkh_script(alice), 500_0000_0000);
+        let cb1_id = cb1.tx_hash();
+        let blk1 = make_block(&genesis, 1, t1, 0x0001, vec![cb1], vec![]);
+
+        // Block 2: fund 4 atomic swap P2SH contracts + 1 ordinary non-swap P2SH + change.
+        let sec0 = [0xa0u8; 32];
+        let sh0 = [0xb0u8; 32];
+        let lt_sell = i64::from(t2) + 8 * 3_600; // 8h => DCRDEX Sell
+        let contract0 = build_swap_contract(sh0, bob, alice, lt_sell);
+
+        let sec1 = [0xa1u8; 32];
+        let sh1 = [0xb1u8; 32];
+        let lt_buy = i64::from(t2) + 20 * 3_600; // 20h => DCRDEX Buy
+        let contract1 = build_swap_contract(sh1, carol, alice, lt_buy);
+
+        let sec2 = [0xa2u8; 32];
+        let sh2 = [0xb2u8; 32];
+        let lt_unknown = i64::from(t2) + 48 * 3_600; // 48h => None (non-DEX)
+        let contract2 = build_swap_contract(sh2, bob, carol, lt_unknown);
+
+        let sh3 = [0xb3u8; 32];
+        let contract3 = build_swap_contract(sh3, bob, alice, lt_sell); // 8h => Sell, refunded
+
+        let plain_p2sh_redeem = vec![0x51u8; 100]; // non-swap P2SH redeem script
+
+        let fund_tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: cb1_id,
+                    index: 1,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 500_0000_0000,
+                block_height: 1,
+                block_index: 0,
+                signature_script: vec![OP_0],
+            }],
+            tx_out: vec![
+                TxOut {
+                    value: 40_0000_0000,
+                    version: 0,
+                    pk_script: p2sh_script_for(&contract0),
+                },
+                TxOut {
+                    value: 25_0000_0000,
+                    version: 0,
+                    pk_script: p2sh_script_for(&contract1),
+                },
+                TxOut {
+                    value: 15_0000_0000,
+                    version: 0,
+                    pk_script: p2sh_script_for(&contract2),
+                },
+                TxOut {
+                    value: 10_0000_0000,
+                    version: 0,
+                    pk_script: p2sh_script_for(&contract3),
+                },
+                TxOut {
+                    value: 5_0000_0000,
+                    version: 0,
+                    pk_script: p2sh_script_for(&plain_p2sh_redeem),
+                },
+                TxOut {
+                    value: 404_9999_0000,
+                    version: 0,
+                    pk_script: p2pkh_script(alice),
+                },
+            ],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let fund_txid = fund_tx.tx_hash();
+        let cb2 = make_coinbase(2, p2pkh_script(alice), 10_0000_0000);
+        let blk2 = make_block(&blk1, 2, t2, 0x0001, vec![cb2, fund_tx], vec![]);
+
+        // Block 3: single multi-input tx redeems contract0 (Sell, 40 DCR), contract1 (Buy, 25 DCR),
+        // AND spends plain_p2sh_redeem (5 DCR, must be ignored by swap indexer).
+        let non_swap_sig = ScriptBuilder::new()
+            .add_data(&[0x30u8; 72])
+            .add_data(&[0x02u8; 33])
+            .add_op(OP_0)
+            .add_data(&plain_p2sh_redeem)
+            .script()
+            .unwrap();
+        let multi_redeem_tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![
+                TxIn {
+                    previous_out_point: OutPoint {
+                        hash: fund_txid,
+                        index: 0,
+                        tree: TX_TREE_REGULAR,
+                    },
+                    sequence: u32::MAX,
+                    value_in: 40_0000_0000,
+                    block_height: 2,
+                    block_index: 1,
+                    signature_script: swap_redeem_sig_script(&sec0, &contract0),
+                },
+                TxIn {
+                    previous_out_point: OutPoint {
+                        hash: fund_txid,
+                        index: 1,
+                        tree: TX_TREE_REGULAR,
+                    },
+                    sequence: u32::MAX,
+                    value_in: 25_0000_0000,
+                    block_height: 2,
+                    block_index: 1,
+                    signature_script: swap_redeem_sig_script(&sec1, &contract1),
+                },
+                TxIn {
+                    previous_out_point: OutPoint {
+                        hash: fund_txid,
+                        index: 4,
+                        tree: TX_TREE_REGULAR,
+                    },
+                    sequence: u32::MAX,
+                    value_in: 5_0000_0000,
+                    block_height: 2,
+                    block_index: 1,
+                    signature_script: non_swap_sig,
+                },
+            ],
+            tx_out: vec![TxOut {
+                value: 69_9999_0000,
+                version: 0,
+                pk_script: p2pkh_script(bob),
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let multi_redeem_txid = multi_redeem_tx.tx_hash();
+        let cb3 = make_coinbase(3, p2pkh_script(alice), 10_0000_0000);
+        let blk3 = make_block(&blk2, 3, t3, 0x0001, vec![cb3, multi_redeem_tx], vec![]);
+
+        // Block 4 (Day 2): refund contract3 (10 DCR, Sell) + redeem contract2 (15 DCR, 48h => None).
+        let refund_tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: fund_txid,
+                    index: 3,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 10_0000_0000,
+                block_height: 2,
+                block_index: 1,
+                signature_script: swap_refund_sig_script(&contract3),
+            }],
+            tx_out: vec![TxOut {
+                value: 9_9999_0000,
+                version: 0,
+                pk_script: p2pkh_script(alice),
+            }],
+            lock_time: lt_sell as u32,
+            expiry: 0,
+        };
+        let refund_txid = refund_tx.tx_hash();
+        let unknown_dir_redeem_tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: fund_txid,
+                    index: 2,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 15_0000_0000,
+                block_height: 2,
+                block_index: 1,
+                signature_script: swap_redeem_sig_script(&sec2, &contract2),
+            }],
+            tx_out: vec![TxOut {
+                value: 14_9999_0000,
+                version: 0,
+                pk_script: p2pkh_script(bob),
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let cb4 = make_coinbase(4, p2pkh_script(alice), 10_0000_0000);
+        let blk4 = make_block(
+            &blk3,
+            4,
+            t4,
+            0x0001,
+            vec![cb4, refund_tx, unknown_dir_redeem_tx],
+            vec![],
+        );
+
+        // Block 5 (Day 2): same-block contract funding + redemption (30 DCR, 8h Sell).
+        let sec5 = [0xa5u8; 32];
+        let sh5 = [0xb5u8; 32];
+        let contract5 = build_swap_contract(sh5, bob, alice, i64::from(t5) + 8 * 3_600);
+        let fund5_tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: fund_txid,
+                    index: 5,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 404_9999_0000,
+                block_height: 2,
+                block_index: 1,
+                signature_script: vec![OP_0],
+            }],
+            tx_out: vec![
+                TxOut {
+                    value: 30_0000_0000,
+                    version: 0,
+                    pk_script: p2sh_script_for(&contract5),
+                },
+                TxOut {
+                    value: 374_9998_0000,
+                    version: 0,
+                    pk_script: p2pkh_script(alice),
+                },
+            ],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let fund5_txid = fund5_tx.tx_hash();
+        let redeem5_tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: fund5_txid,
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 30_0000_0000,
+                block_height: 5,
+                block_index: 1,
+                signature_script: swap_redeem_sig_script(&sec5, &contract5),
+            }],
+            tx_out: vec![TxOut {
+                value: 29_9999_0000,
+                version: 0,
+                pk_script: p2pkh_script(bob),
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let redeem5_txid = redeem5_tx.tx_hash();
+        let cb5 = make_coinbase(5, p2pkh_script(alice), 10_0000_0000);
+        let blk5 = make_block(
+            &blk4,
+            5,
+            t5,
+            0x0001,
+            vec![cb5, fund5_tx, redeem5_tx],
+            vec![],
+        );
+
+        // Block 6 (Day 2): DISAPPROVES Block 5's regular tree (`vote_bits = 0x0000`).
+        let cb6 = make_coinbase(6, p2pkh_script(alice), 10_0000_0000);
+        let blk6 = make_block(&blk5, 6, t6, 0x0000, vec![cb6], vec![]);
+
+        // Connect single-block-at-a-time on `store` and assert state at every step.
+        store.connect_blocks_batch(&[(0, &genesis)]).unwrap();
+        store.connect_blocks_batch(&[(1, &blk1)]).unwrap();
+        store.connect_blocks_batch(&[(2, &blk2)]).unwrap();
+        assert_eq!(store.swap_summary().unwrap(), SwapSummary::default());
+
+        // After Block 3: multi-input claim counted per input (2 redeems: 40 Sell + 25 Buy).
+        store.connect_blocks_batch(&[(3, &blk3)]).unwrap();
+        let s3 = store.swap_summary().unwrap();
+        assert_eq!(s3.total_redeem_count, 2);
+        assert_eq!(s3.total_redeem_atoms, 65_0000_0000);
+        assert_eq!(s3.total_refund_count, 0);
+        assert_eq!(s3.total_buy_count, 1);
+        assert_eq!(s3.total_buy_atoms, 25_0000_0000);
+        assert_eq!(s3.total_sell_count, 1);
+        assert_eq!(s3.total_sell_atoms, 40_0000_0000);
+        assert_eq!(s3.first_swap_height, Some(3));
+        assert_eq!(s3.last_swap_height, Some(3));
+
+        // After Block 4: refund + unknown-direction redeem do not inflate buy/sell counters.
+        store.connect_blocks_batch(&[(4, &blk4)]).unwrap();
+        let s4 = store.swap_summary().unwrap();
+        assert_eq!(s4.total_redeem_count, 3);
+        assert_eq!(s4.total_redeem_atoms, 80_0000_0000);
+        assert_eq!(s4.total_refund_count, 1);
+        assert_eq!(s4.total_refund_atoms, 10_0000_0000);
+        assert_eq!(s4.total_buy_count, 1);
+        assert_eq!(s4.total_buy_atoms, 25_0000_0000);
+        assert_eq!(s4.total_sell_count, 1);
+        assert_eq!(s4.total_sell_atoms, 40_0000_0000);
+        assert_eq!(s4.first_swap_height, Some(3));
+        assert_eq!(s4.last_swap_height, Some(4));
+
+        // After Block 5: same-block contract + redeem detected with Sell direction.
+        store.connect_blocks_batch(&[(5, &blk5)]).unwrap();
+        let s5 = store.swap_summary().unwrap();
+        assert_eq!(s5.total_redeem_count, 4);
+        assert_eq!(s5.total_redeem_atoms, 110_0000_0000);
+        assert_eq!(s5.total_sell_count, 2);
+        assert_eq!(s5.total_sell_atoms, 70_0000_0000);
+        assert_eq!(s5.last_swap_height, Some(5));
+
+        // After Block 6: disapproval reverses Block 5's swap and refreshes last_swap_height.
+        store.connect_blocks_batch(&[(6, &blk6)]).unwrap();
+        assert_eq!(store.swap_summary().unwrap(), s4);
+
+        // Batch-connect blocks 0..=6 in a single transaction -> byte-for-byte DB parity!
+        store_batch
+            .connect_blocks_batch(&[
+                (0, &genesis),
+                (1, &blk1),
+                (2, &blk2),
+                (3, &blk3),
+                (4, &blk4),
+                (5, &blk5),
+                (6, &blk6),
+            ])
+            .unwrap();
+        assert_eq!(
+            store_batch.debug_dump_all_tables().unwrap(),
+            store.debug_dump_all_tables().unwrap()
+        );
+
+        // Verify daily stats across both UTC days.
+        let daily = store.list_daily_swap_stats().unwrap();
+        assert_eq!(daily.len(), 2);
+        assert_eq!(daily[0].0, day1);
+        assert_eq!(daily[0].1.redeem_count, 2);
+        assert_eq!(daily[0].1.redeem_atoms, 65_0000_0000);
+        assert_eq!(daily[0].1.buy_count, 1);
+        assert_eq!(daily[0].1.sell_count, 1);
+        assert_eq!(daily[1].0, day2);
+        assert_eq!(daily[1].1.redeem_count, 1);
+        assert_eq!(daily[1].1.redeem_atoms, 15_0000_0000);
+        assert_eq!(daily[1].1.refund_count, 1);
+        assert_eq!(daily[1].1.refund_atoms, 10_0000_0000);
+        assert_eq!(daily[1].1.buy_count, 0);
+        assert_eq!(daily[1].1.sell_count, 0);
+
+        // Verify reverse-chronological ordering and `?from=<height>&limit=<n>` pagination.
+        let all_events = store.list_swap_events(None, 10).unwrap();
+        assert_eq!(all_events.len(), 4);
+        assert_eq!(
+            all_events
+                .iter()
+                .map(|e| (e.height, e.event_idx, e.status, e.direction))
+                .collect::<Vec<_>>(),
+            vec![
+                (4, 1, SwapStatus::Redeemed, None),
+                (4, 0, SwapStatus::Refunded, Some(SwapDirection::Sell)),
+                (3, 1, SwapStatus::Redeemed, Some(SwapDirection::Buy)),
+                (3, 0, SwapStatus::Redeemed, Some(SwapDirection::Sell)),
+            ]
+        );
+        let from_3 = store.list_swap_events(Some(3), 10).unwrap();
+        assert_eq!(from_3.len(), 2);
+        assert!(from_3.iter().all(|e| e.height == 3));
+        assert_eq!(store.list_swap_events(None, 2).unwrap().len(), 2);
+        assert_eq!(
+            store.list_swap_events(Some(2), 10).unwrap(),
+            [] as [SwapEvent; 0]
+        );
+
+        // Verify on-demand transaction swap inspection (contract funding tx, redeem tx, refund tx,
+        // and disapproved tx).
+        let (fund_loc, fund_decoded) = store.read_tx(&fund_txid).unwrap().unwrap();
+        let fund_spent = store
+            .get_spent_by_outputs(&fund_txid, fund_decoded.tx_out.len() as u32)
+            .unwrap();
+        let fund_swaps = store
+            .inspect_tx_swaps(
+                &fund_txid,
+                &fund_decoded,
+                Some(&fund_loc),
+                Some(t2),
+                &fund_spent,
+            )
+            .unwrap();
+        assert_eq!(fund_swaps.len(), 4);
+        assert!(fund_swaps.iter().all(|a| a.role == TxSwapRole::Contract));
+        assert_eq!(fund_swaps[0].vout, Some(0));
+        assert_eq!(fund_swaps[0].status, SwapStatus::Redeemed);
+        assert_eq!(fund_swaps[0].direction, Some(SwapDirection::Sell));
+        assert_eq!(fund_swaps[0].secret.as_deref(), Some(sec0.as_slice()));
+        assert_eq!(fund_swaps[3].vout, Some(3));
+        assert_eq!(fund_swaps[3].status, SwapStatus::Refunded);
+        assert_eq!(fund_swaps[3].secret, None);
+
+        let (mr_loc, mr_decoded) = store.read_tx(&multi_redeem_txid).unwrap().unwrap();
+        let mr_swaps = store
+            .inspect_tx_swaps(
+                &multi_redeem_txid,
+                &mr_decoded,
+                Some(&mr_loc),
+                Some(t3),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(mr_swaps.len(), 2);
+        assert_eq!(mr_swaps[0].role, TxSwapRole::Redeem);
+        assert_eq!(mr_swaps[0].vin, Some(0));
+        assert_eq!(mr_swaps[0].direction, Some(SwapDirection::Sell));
+        assert_eq!(mr_swaps[0].funding_height, Some(2));
+        assert_eq!(mr_swaps[1].vin, Some(1));
+        assert_eq!(mr_swaps[1].direction, Some(SwapDirection::Buy));
+
+        let (rf_loc, rf_decoded) = store.read_tx(&refund_txid).unwrap().unwrap();
+        let rf_swaps = store
+            .inspect_tx_swaps(&refund_txid, &rf_decoded, Some(&rf_loc), Some(t4), &[])
+            .unwrap();
+        assert_eq!(rf_swaps.len(), 1);
+        assert_eq!(rf_swaps[0].role, TxSwapRole::Refund);
+        assert_eq!(rf_swaps[0].status, SwapStatus::Refunded);
+        assert_eq!(rf_swaps[0].secret, None);
+
+        // Disapproved Block 5 redeem tx returns empty swap annotations.
+        let (r5_loc, r5_decoded) = store.read_tx(&redeem5_txid).unwrap().unwrap();
+        assert!(r5_loc.disapproved);
+        assert_eq!(
+            store
+                .inspect_tx_swaps(&redeem5_txid, &r5_decoded, Some(&r5_loc), Some(t5), &[])
+                .unwrap(),
+            [] as [TxSwapAnnotation; 0]
+        );
+
+        // Rollback Block 6 -> Block 5 restores the disapproved Block 5 swap!
+        store.rollback_to_height(5).unwrap();
+        assert_eq!(store.swap_summary().unwrap(), s5);
+
+        // Rollback to Block 3 removes Day 2 cleanly from swap_daily.
+        store.rollback_to_height(3).unwrap();
+        assert_eq!(store.swap_summary().unwrap(), s3);
+        let daily_rb3 = store.list_daily_swap_stats().unwrap();
+        assert_eq!(daily_rb3.len(), 1);
+        assert_eq!(daily_rb3[0].0, day1);
+
+        // Rollback to Block 1 clears all swap tables completely.
+        store.rollback_to_height(1).unwrap();
+        assert_eq!(store.swap_summary().unwrap(), SwapSummary::default());
+        assert_eq!(
+            store.list_swap_events(None, 10).unwrap(),
+            [] as [SwapEvent; 0]
+        );
+        assert_eq!(
+            store.list_daily_swap_stats().unwrap(),
+            [] as [(u32, DailySwapStats); 0]
+        );
+
+        // Read-only status reports the same swap summary as live queries.
+        drop(store_batch);
+        let (_, _, _, ro_swaps) = ChainStore::read_status_read_only(dir_batch.path()).unwrap();
+        assert_eq!(ro_swaps, s4);
     }
 }

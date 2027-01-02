@@ -72,6 +72,7 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
         .route("/download/address/{addr_csv}", get(pages::address_csv))
         .route("/staking", get(pages::staking_page))
         .route("/privacy", get(pages::privacy_page))
+        .route("/swaps", get(pages::swaps_page))
         .route("/treasury", get(pages::treasury_page))
         .route("/governance", get(pages::governance_page))
         .route("/map", get(pages::map_page))
@@ -92,6 +93,7 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
         .route("/api/v1/mempool", get(api::api_mempool))
         .route("/api/v1/staking", get(api::api_staking))
         .route("/api/v1/privacy", get(api::api_privacy))
+        .route("/api/v1/swaps", get(api::api_swaps))
         .route("/api/v1/treasury", get(api::api_treasury))
         .route("/api/v1/agendas", get(api::api_agendas))
         .route("/api/v1/charts", get(api::api_charts))
@@ -288,6 +290,7 @@ mod tests {
             "/mempool",
             "/staking",
             "/privacy",
+            "/swaps",
             "/treasury",
             "/governance",
             "/map",
@@ -303,6 +306,7 @@ mod tests {
             "/api/v1/mempool",
             "/api/v1/staking",
             "/api/v1/privacy",
+            "/api/v1/swaps",
             "/api/v1/treasury",
             "/api/v1/agendas",
             "/api/v1/charts",
@@ -4756,5 +4760,592 @@ assert.equal(brandEl.title, 'explorer.testnet.decredcommunity.org');
         )
         .unwrap();
         assert!(docs_html.contains("supply/circulating"));
+    }
+
+    #[tokio::test]
+    async fn swaps_page_api_pagination_and_tx_annotations_work_end_to_end() {
+        use dcroxide_chainhash::Hash;
+        use dcroxide_txscript::stdaddr::hash160;
+        use dcroxide_txscript::{
+            OP_0, OP_1, OP_CHECKLOCKTIMEVERIFY, OP_CHECKSIG, OP_DATA_20, OP_DROP, OP_DUP, OP_ELSE,
+            OP_ENDIF, OP_EQUAL, OP_EQUALVERIFY, OP_HASH160, OP_IF, OP_RETURN, OP_SHA256, OP_SIZE,
+            ScriptBuilder,
+        };
+        use dcroxide_wire::{
+            BlockHeader, MsgBlock, MsgTx, NULL_BLOCK_HEIGHT, NULL_BLOCK_INDEX, OutPoint,
+            TX_TREE_REGULAR, TxIn, TxOut, TxSerializeType,
+        };
+
+        let p2pkh = |h: [u8; 20]| {
+            let mut s = vec![OP_DUP, OP_HASH160, OP_DATA_20];
+            s.extend_from_slice(&h);
+            s.extend_from_slice(&[OP_EQUALVERIFY, OP_CHECKSIG]);
+            s
+        };
+        let p2sh_for = |redeem_script: &[u8]| {
+            let h = hash160(redeem_script);
+            let mut s = vec![OP_HASH160, OP_DATA_20];
+            s.extend_from_slice(&h);
+            s.push(OP_EQUAL);
+            s
+        };
+        let make_contract = |sh: [u8; 32], rec: [u8; 20], refh: [u8; 20], lt: i64| {
+            ScriptBuilder::new()
+                .add_op(OP_IF)
+                .add_op(OP_SIZE)
+                .add_int64(32)
+                .add_op(OP_EQUALVERIFY)
+                .add_op(OP_SHA256)
+                .add_data(&sh)
+                .add_op(OP_EQUALVERIFY)
+                .add_op(OP_DUP)
+                .add_op(OP_HASH160)
+                .add_data(&rec)
+                .add_op(OP_ELSE)
+                .add_int64(lt)
+                .add_op(OP_CHECKLOCKTIMEVERIFY)
+                .add_op(OP_DROP)
+                .add_op(OP_DUP)
+                .add_op(OP_HASH160)
+                .add_data(&refh)
+                .add_op(OP_ENDIF)
+                .add_op(OP_EQUALVERIFY)
+                .add_op(OP_CHECKSIG)
+                .script()
+                .unwrap()
+        };
+        let make_redeem_sig = |secret: &[u8], contract: &[u8]| {
+            ScriptBuilder::new()
+                .add_data(&[0x30u8; 72])
+                .add_data(&[0x02u8; 33])
+                .add_data(secret)
+                .add_op(OP_1)
+                .add_data(contract)
+                .script()
+                .unwrap()
+        };
+        let make_refund_sig = |contract: &[u8]| {
+            ScriptBuilder::new()
+                .add_data(&[0x30u8; 72])
+                .add_data(&[0x02u8; 33])
+                .add_op(OP_0)
+                .add_data(contract)
+                .script()
+                .unwrap()
+        };
+        let make_cb = |height: u32, h20: [u8; 20], val: i64| {
+            let mut op_ret = vec![OP_RETURN, 0x0c];
+            op_ret.extend_from_slice(&height.to_le_bytes());
+            op_ret.extend_from_slice(&[0u8; 8]);
+            MsgTx {
+                ser_type: TxSerializeType::Full,
+                version: 3,
+                tx_in: vec![TxIn {
+                    previous_out_point: OutPoint {
+                        hash: Hash::ZERO,
+                        index: u32::MAX,
+                        tree: TX_TREE_REGULAR,
+                    },
+                    sequence: u32::MAX,
+                    value_in: val,
+                    block_height: NULL_BLOCK_HEIGHT,
+                    block_index: NULL_BLOCK_INDEX,
+                    signature_script: height.to_le_bytes().to_vec(),
+                }],
+                tx_out: vec![
+                    TxOut {
+                        value: 0,
+                        version: 0,
+                        pk_script: op_ret,
+                    },
+                    TxOut {
+                        value: val,
+                        version: 0,
+                        pk_script: p2pkh(h20),
+                    },
+                ],
+                lock_time: 0,
+                expiry: 0,
+            }
+        };
+
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), DcrNetwork::Simnet, 16 * 1024 * 1024).unwrap());
+        let genesis = DcrNetwork::Simnet.params().genesis_block.clone();
+        let alice = [0x11; 20];
+        let bob_priv = [0x42u8; 32];
+        let bob_pub = dcroxide_dcrec::secp256k1::PrivateKey::from_bytes(&bob_priv)
+            .unwrap()
+            .public_key()
+            .serialize_compressed();
+        let bob = hash160(&bob_pub);
+        let t1: u32 = 1_700_000_000;
+        let t2: u32 = 1_700_000_300;
+        let t3: u32 = 1_700_001_000;
+        let t4: u32 = 1_700_086_400;
+
+        let cb1 = make_cb(1, alice, 200_0000_0000);
+        let cb1_id = cb1.tx_hash();
+        let blk1 = MsgBlock {
+            header: BlockHeader {
+                prev_block: genesis.block_hash(),
+                height: 1,
+                timestamp: t1,
+                vote_bits: 0x0001,
+                ..genesis.header
+            },
+            transactions: vec![cb1],
+            stransactions: vec![],
+        };
+
+        let sec_sell = [0xc1u8; 32];
+        let sh_sell = [0xd1u8; 32];
+        let contract_sell = make_contract(sh_sell, bob, alice, i64::from(t2) + 8 * 3_600);
+        let sh_refund = [0xd2u8; 32];
+        let contract_refund = make_contract(sh_refund, bob, alice, i64::from(t2) + 20 * 3_600);
+        // Real SHA-256 (secret, secret_hash) pair so mempool consensus script execution verifies it.
+        let sec_mp: [u8; 32] =
+            hex::decode("86a1785f2d2eda4087585d8c02cb3d90f3bf1d56664d4f6a1830ddd3b28d347b")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let sh_mp: [u8; 32] =
+            hex::decode("c2fa2b7aba2e7b21cb2be2c79d266f226debee8d44a497f47a0863c7c0308c67")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let contract_mp = make_contract(sh_mp, bob, alice, i64::from(t2) + 20 * 3_600);
+
+        let fund_tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: cb1_id,
+                    index: 1,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 200_0000_0000,
+                block_height: 1,
+                block_index: 0,
+                signature_script: vec![OP_0],
+            }],
+            tx_out: vec![
+                TxOut {
+                    value: 40_0000_0000,
+                    version: 0,
+                    pk_script: p2sh_for(&contract_sell),
+                },
+                TxOut {
+                    value: 20_0000_0000,
+                    version: 0,
+                    pk_script: p2sh_for(&contract_refund),
+                },
+                TxOut {
+                    value: 15_0000_0000,
+                    version: 0,
+                    pk_script: p2sh_for(&contract_mp),
+                },
+                TxOut {
+                    value: 124_9999_0000,
+                    version: 0,
+                    pk_script: p2pkh(alice),
+                },
+            ],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let fund_txid = fund_tx.tx_hash();
+        let blk2 = MsgBlock {
+            header: BlockHeader {
+                prev_block: blk1.block_hash(),
+                height: 2,
+                timestamp: t2,
+                vote_bits: 0x0001,
+                ..blk1.header
+            },
+            transactions: vec![make_cb(2, alice, 10_0000_0000), fund_tx],
+            stransactions: vec![],
+        };
+
+        let redeem_tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: fund_txid,
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 40_0000_0000,
+                block_height: 2,
+                block_index: 1,
+                signature_script: make_redeem_sig(&sec_sell, &contract_sell),
+            }],
+            tx_out: vec![TxOut {
+                value: 39_9999_0000,
+                version: 0,
+                pk_script: p2pkh(bob),
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let redeem_txid = redeem_tx.tx_hash();
+        let blk3 = MsgBlock {
+            header: BlockHeader {
+                prev_block: blk2.block_hash(),
+                height: 3,
+                timestamp: t3,
+                vote_bits: 0x0001,
+                ..blk2.header
+            },
+            transactions: vec![make_cb(3, alice, 10_0000_0000), redeem_tx],
+            stransactions: vec![],
+        };
+
+        let refund_tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: fund_txid,
+                    index: 1,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 20_0000_0000,
+                block_height: 2,
+                block_index: 1,
+                signature_script: make_refund_sig(&contract_refund),
+            }],
+            tx_out: vec![TxOut {
+                value: 19_9999_0000,
+                version: 0,
+                pk_script: p2pkh(alice),
+            }],
+            lock_time: t2 + 20 * 3_600,
+            expiry: 0,
+        };
+        let refund_txid = refund_tx.tx_hash();
+        let blk4 = MsgBlock {
+            header: BlockHeader {
+                prev_block: blk3.block_hash(),
+                height: 4,
+                timestamp: t4,
+                vote_bits: 0x0001,
+                ..blk3.header
+            },
+            transactions: vec![make_cb(4, alice, 10_0000_0000), refund_tx],
+            stransactions: vec![],
+        };
+
+        store
+            .connect_blocks_batch(&[
+                (0, &genesis),
+                (1, &blk1),
+                (2, &blk2),
+                (3, &blk3),
+                (4, &blk4),
+            ])
+            .unwrap();
+
+        let state = test_state(store, DcrNetwork::Simnet, NetworkSnapshot::default());
+
+        // Insert a real consensus-signed unconfirmed mempool redeem tx spending contract_mp (vout 2, Buy).
+        let mut mp_redeem_tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: fund_txid,
+                    index: 2,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 15_0000_0000,
+                block_height: 2,
+                block_index: 1,
+                signature_script: Vec::new(),
+            }],
+            tx_out: vec![TxOut {
+                value: 14_9999_0000,
+                version: 0,
+                pk_script: p2pkh(bob),
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let mp_sig = dcroxide_txscript::sign::raw_tx_in_signature(
+            &mp_redeem_tx,
+            0,
+            &contract_mp,
+            dcroxide_txscript::SIG_HASH_ALL,
+            &bob_priv,
+            dcroxide_txscript::sign::SignatureType::EcdsaSecp256k1,
+        )
+        .unwrap();
+        mp_redeem_tx.tx_in[0].signature_script = ScriptBuilder::new()
+            .add_data(&mp_sig)
+            .add_data(&bob_pub)
+            .add_data(&sec_mp)
+            .add_op(OP_1)
+            .add_data(&contract_mp)
+            .script()
+            .unwrap();
+        let mp_redeem_txid = mp_redeem_tx.tx_hash();
+        assert!(state.mempool.insert(mp_redeem_tx, &state.store).is_some());
+
+        let app = build_router(state);
+
+        // 1. /api/v1/swaps returns summary, daily, and recent swap events.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/swaps")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let swaps_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(swaps_json["summary"]["total_redeem_count"], 1);
+        assert_eq!(swaps_json["summary"]["total_redeem_atoms"], 40_0000_0000u64);
+        assert_eq!(swaps_json["summary"]["total_refund_count"], 1);
+        assert_eq!(swaps_json["summary"]["total_refund_atoms"], 20_0000_0000u64);
+        assert_eq!(swaps_json["summary"]["total_sell_count"], 1);
+        assert_eq!(swaps_json["summary"]["total_buy_count"], 0);
+        assert_eq!(swaps_json["summary"]["first_swap_height"], 3);
+        assert_eq!(swaps_json["summary"]["last_swap_height"], 4);
+        assert_eq!(swaps_json["daily"].as_array().unwrap().len(), 2);
+        let recent = swaps_json["recent"].as_array().unwrap();
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0]["height"], 4);
+        assert_eq!(recent[0]["status"], "refunded");
+        assert_eq!(recent[0]["direction"], "buy");
+        assert_eq!(recent[1]["height"], 3);
+        assert_eq!(recent[1]["status"], "redeemed");
+        assert_eq!(recent[1]["direction"], "sell");
+        assert_eq!(recent[1]["txid"], redeem_txid.to_string());
+        assert_eq!(recent[1]["contract_txid"], fund_txid.to_string());
+
+        // 2. Pagination via ?from=3&limit=1.
+        let paged = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/swaps?from=3&limit=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(paged.status(), StatusCode::OK);
+        let paged_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(paged.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let paged_recent = paged_json["recent"].as_array().unwrap();
+        assert_eq!(paged_recent.len(), 1);
+        assert_eq!(paged_recent[0]["height"], 3);
+
+        // 3. /api/v1/status exposes additive swap totals.
+        let st_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let st_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(st_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(st_json["swap_redeem_count"], 1);
+        assert_eq!(st_json["swap_redeem_atoms"], 40_0000_0000u64);
+        assert_eq!(st_json["swap_refund_count"], 1);
+
+        // 4. /api/v1/tx/{txid} exposes swap annotations on contract, redeem, refund, and mempool txs.
+        let tx_contract: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(
+                app.clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/api/v1/tx/{fund_txid}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let fund_swaps = tx_contract["swaps"].as_array().unwrap();
+        assert_eq!(fund_swaps.len(), 2);
+        assert_eq!(fund_swaps[0]["role"], "contract");
+        assert_eq!(fund_swaps[0]["status"], "redeemed");
+        assert_eq!(fund_swaps[0]["spend_txid"], redeem_txid.to_string());
+        assert_eq!(fund_swaps[0]["secret"], hex::encode(sec_sell));
+        assert_eq!(fund_swaps[1]["role"], "contract");
+        assert_eq!(fund_swaps[1]["status"], "refunded");
+        assert_eq!(fund_swaps[1]["spend_txid"], refund_txid.to_string());
+        assert!(fund_swaps[1]["secret"].is_null());
+
+        let tx_redeem: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(
+                app.clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/api/v1/tx/{redeem_txid}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tx_redeem["swaps"][0]["role"], "redeem");
+        assert_eq!(tx_redeem["swaps"][0]["direction"], "sell");
+        assert_eq!(
+            tx_redeem["swaps"][0]["contract_txid"],
+            fund_txid.to_string()
+        );
+        assert_eq!(tx_redeem["swaps"][0]["secret"], hex::encode(sec_sell));
+
+        let tx_mp: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(
+                app.clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/api/v1/tx/{mp_redeem_txid}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tx_mp["confirmed"], false);
+        assert_eq!(tx_mp["swaps"][0]["role"], "redeem");
+        assert_eq!(tx_mp["swaps"][0]["direction"], "buy");
+        assert_eq!(tx_mp["swaps"][0]["amount_atoms"], 15_0000_0000u64);
+
+        // 5. /swaps HTML page, /swaps?from=3, and /tx/{txid} HTML panels render cleanly.
+        let swaps_html = String::from_utf8(
+            axum::body::to_bytes(
+                app.clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/swaps")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap()
+            .to_vec(),
+        )
+        .unwrap();
+        assert!(swaps_html.contains("<h1>Atomic Swaps</h1>"));
+        assert!(swaps_html.contains(r#"href="/swaps""#));
+        assert!(swaps_html.contains("Daily Redeemed Volume (DCR)"));
+        assert!(swaps_html.contains(&redeem_txid.to_string()));
+        assert!(swaps_html.contains(&refund_txid.to_string()));
+
+        let swaps_paged_html = String::from_utf8(
+            axum::body::to_bytes(
+                app.clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/swaps?from=3")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap()
+            .to_vec(),
+        )
+        .unwrap();
+        assert!(swaps_paged_html.contains("← Latest"));
+        assert!(swaps_paged_html.contains(&redeem_txid.to_string()));
+        assert!(!swaps_paged_html.contains(&refund_txid.to_string()));
+
+        let tx_html = String::from_utf8(
+            axum::body::to_bytes(
+                app.clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/tx/{redeem_txid}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap()
+            .to_vec(),
+        )
+        .unwrap();
+        assert!(tx_html.contains("Atomic Swap Redemption"));
+        assert!(tx_html.contains("Atomic Swap Metadata"));
+        assert!(tx_html.contains(&hex::encode(sec_sell)));
+        assert!(tx_html.contains(&fund_txid.to_string()));
+
+        let api_docs_html = String::from_utf8(
+            axum::body::to_bytes(
+                app.oneshot(Request::builder().uri("/api").body(Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap()
+            .to_vec(),
+        )
+        .unwrap();
+        assert!(api_docs_html.contains("/api/v1/swaps"));
     }
 }

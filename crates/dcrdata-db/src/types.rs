@@ -6,10 +6,13 @@ use dcroxide_txscript::stdaddr::{
     new_address_pub_key_hash_ed25519_v0, new_address_pub_key_hash_schnorr_secp256k1_v0,
     new_address_script_hash_v0_from_hash,
 };
-use dcroxide_txscript::stdscript::{ExtractedAddrHash, ScriptType, for_each_extracted_addr_hash};
+use dcroxide_txscript::stdscript::{
+    ExtractedAddrHash, ScriptType, extract_atomic_swap_data_pushes_v0, for_each_extracted_addr_hash,
+};
 use dcroxide_txscript::{
-    OP_1, OP_2, OP_CHECKSIG, OP_CHECKSIGALT, OP_DATA_20, OP_DUP, OP_EQUAL, OP_EQUALVERIFY,
-    OP_HASH160, OP_SSGEN, OP_SSRTX, OP_SSTX, OP_SSTXCHANGE, OP_TGEN,
+    LOCK_TIME_THRESHOLD, OP_0, OP_1, OP_2, OP_CHECKSIG, OP_CHECKSIGALT, OP_DATA_20, OP_DUP,
+    OP_EQUAL, OP_EQUALVERIFY, OP_HASH160, OP_SSGEN, OP_SSRTX, OP_SSTX, OP_SSTXCHANGE, OP_TGEN,
+    ScriptTokenizer,
 };
 use dcroxide_wire::MsgTx;
 use serde::{Deserialize, Serialize};
@@ -541,6 +544,16 @@ impl AddrKey {
     #[inline]
     pub const fn as_bytes(&self) -> &[u8; 21] {
         &self.0
+    }
+
+    /// Builds a version-0 ECDSA secp256k1 P2PKH [`AddrKey`] from a 20-byte public-key hash.
+    #[inline]
+    #[must_use]
+    pub fn from_p2pkh_ecdsa(hash: [u8; 20]) -> Self {
+        let mut raw = [0u8; 21];
+        raw[0] = Self::KIND_P2PKH_ECDSA;
+        raw[1..].copy_from_slice(&hash);
+        Self(raw)
     }
 
     /// Reconstructs the exact version-0 `pk_script` bytes for hash-based
@@ -1238,6 +1251,456 @@ pub struct BlockMixUndo {
     pub stake_undo: MixTreeUndo,
 }
 
+// ── Atomic swap analytics ────────────────────────────────────────────────────
+
+/// Upper bound (in seconds after the funding block timestamp) classifying a DCRDEX
+/// atomic swap contract as a taker sell (DCRDEX locks taker DCR for 8 hours).
+pub const DEX_SELL_MAX_LOCKTIME_SECS: u64 = 12 * 3_600;
+
+/// Upper bound (in seconds after the funding block timestamp) classifying a DCRDEX
+/// atomic swap contract as a maker buy (DCRDEX locks maker DCR for 20 hours).
+pub const DEX_BUY_MAX_LOCKTIME_SECS: u64 = 21 * 3_600;
+
+/// Minimum byte length of a valid version-0 P2SH atomic swap spending `signature_script`
+/// (the contract redeem script alone is at least 93 bytes plus `OP_PUSHDATA1` framing).
+pub const MIN_SWAP_SIG_SCRIPT_LEN: usize = 96;
+
+/// Resolution outcome of an on-chain atomic swap contract spend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum SwapStatus {
+    /// Contract redeemed via the `OP_TRUE` (`OP_1`) secret-reveal branch.
+    Redeemed = 0,
+    /// Contract refunded after locktime expiry via the `OP_FALSE` (`OP_0`) branch.
+    Refunded = 1,
+}
+
+impl SwapStatus {
+    /// Human-readable display label.
+    #[inline]
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Redeemed => "Redeemed",
+            Self::Refunded => "Refunded",
+        }
+    }
+
+    /// Stable JSON API identifier.
+    #[inline]
+    #[must_use]
+    pub const fn api_name(self) -> &'static str {
+        match self {
+            Self::Redeemed => "redeemed",
+            Self::Refunded => "refunded",
+        }
+    }
+}
+
+/// Inferred DCRDEX trade direction (from the taker's perspective on the DCR leg),
+/// derived from `lock_time - funding_time`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum SwapDirection {
+    /// Maker locked DCR (DCRDEX 20h locktime window: `> 12h` and `<= 21h`), meaning the
+    /// taker bought DCR.
+    Buy = 0,
+    /// Taker locked DCR (DCRDEX 8h locktime window: `<= 12h`), meaning the taker sold DCR.
+    Sell = 1,
+}
+
+impl SwapDirection {
+    /// Human-readable display label.
+    #[inline]
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Buy => "Buy",
+            Self::Sell => "Sell",
+        }
+    }
+
+    /// Stable JSON API identifier.
+    #[inline]
+    #[must_use]
+    pub const fn api_name(self) -> &'static str {
+        match self {
+            Self::Buy => "buy",
+            Self::Sell => "sell",
+        }
+    }
+}
+
+/// Infers the DCRDEX taker trade direction from a contract's `lock_time` and its funding
+/// block's Unix timestamp (`funding_time`).
+///
+/// DCRDEX locks taker DCR contracts for 8 hours and maker DCR contracts for 20 hours from
+/// the match timestamp:
+/// - `0 <= lock_time - funding_time <= 12h` -> `Some(SwapDirection::Sell)` (taker locked DCR)
+/// - `12h < lock_time - funding_time <= 21h` -> `Some(SwapDirection::Buy)` (maker locked DCR)
+/// - block-height locktimes (`< LOCK_TIME_THRESHOLD`), unknown funding times, expired
+///   locktimes (`lock_time < funding_time`), or locktimes beyond `21h` -> `None`.
+#[inline]
+#[must_use]
+pub const fn infer_dex_swap_direction(lock_time: u64, funding_time: u32) -> Option<SwapDirection> {
+    if lock_time < LOCK_TIME_THRESHOLD as u64 || funding_time == 0 {
+        return None;
+    }
+    let Some(diff) = lock_time.checked_sub(funding_time as u64) else {
+        return None;
+    };
+    if diff <= DEX_SELL_MAX_LOCKTIME_SECS {
+        Some(SwapDirection::Sell)
+    } else if diff <= DEX_BUY_MAX_LOCKTIME_SECS {
+        Some(SwapDirection::Buy)
+    } else {
+        None
+    }
+}
+
+/// Parsed fields extracted from a P2SH atomic swap redemption or refund `signature_script`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSwapSpend {
+    /// Whether this input redeemed (`OP_1`) or refunded (`OP_0`) the contract.
+    pub status: SwapStatus,
+    /// Recipient 20-byte pubkey hash from the `OP_IF` branch.
+    pub recipient_hash160: [u8; 20],
+    /// Refund 20-byte pubkey hash from the `OP_ELSE` branch.
+    pub refund_hash160: [u8; 20],
+    /// SHA-256 hash of the atomic swap secret committed in the contract.
+    pub secret_hash: [u8; 32],
+    /// Required byte length of the secret committed in the contract.
+    pub secret_size: u32,
+    /// Revealed secret bytes (present on `Redeemed` spends, `None` on `Refunded`).
+    pub secret: Option<Vec<u8>>,
+    /// CLTV refund locktime from the contract (`>= LOCK_TIME_THRESHOLD` for Unix timestamps).
+    pub lock_time: u64,
+}
+
+/// Extracts version-0 Decred atomic swap metadata from a P2SH spending input's
+/// `signature_script`, matching `decred/dcrdata`'s `txhelpers.ExtractSwapDataFromInputScript`.
+///
+/// Recognized push layouts:
+/// - **Redeem (5 pushes):** `<sig> <pubkey> <secret> OP_1 <contract>`
+/// - **Refund (4 pushes):** `<sig> <pubkey> OP_0 <contract>`
+///
+/// Returns `None` without heap allocation for all non-swap scripts.
+#[must_use]
+pub fn extract_swap_from_sig_script(sig_script: &[u8]) -> Option<ParsedSwapSpend> {
+    if sig_script.len() < MIN_SWAP_SIG_SCRIPT_LEN {
+        return None;
+    }
+
+    let mut tokens: [(u8, &[u8]); 5] = [(0, &[]); 5];
+    let mut count = 0usize;
+    let mut tokenizer = ScriptTokenizer::new(0, sig_script);
+    while tokenizer.next() {
+        if count >= tokens.len() {
+            return None;
+        }
+        tokens[count] = (tokenizer.opcode(), tokenizer.data());
+        count += 1;
+    }
+    if tokenizer.err().is_some() {
+        return None;
+    }
+
+    let is_data_push = |op: u8| (0x01..=0x4e).contains(&op);
+
+    match count {
+        // Redeem: <sig> <pubkey> <secret> OP_1 <contract>
+        5 => {
+            if !is_data_push(tokens[0].0)
+                || !is_data_push(tokens[1].0)
+                || tokens[3].0 != OP_1
+                || !is_data_push(tokens[4].0)
+            {
+                return None;
+            }
+            let secret = if is_data_push(tokens[2].0) {
+                tokens[2].1
+            } else if tokens[2].0 == OP_0 {
+                &[]
+            } else {
+                return None;
+            };
+            let pushes = extract_atomic_swap_data_pushes_v0(tokens[4].1)?;
+            let secret_size = u32::try_from(pushes.secret_size).ok()?;
+            let lock_time = u64::try_from(pushes.lock_time).ok()?;
+            if secret.len() != secret_size as usize {
+                return None;
+            }
+            Some(ParsedSwapSpend {
+                status: SwapStatus::Redeemed,
+                recipient_hash160: pushes.recipient_hash160,
+                refund_hash160: pushes.refund_hash160,
+                secret_hash: pushes.secret_hash,
+                secret_size,
+                secret: Some(secret.to_vec()),
+                lock_time,
+            })
+        }
+        // Refund: <sig> <pubkey> OP_0 <contract>
+        4 => {
+            if !is_data_push(tokens[0].0)
+                || !is_data_push(tokens[1].0)
+                || tokens[2].0 != OP_0
+                || !is_data_push(tokens[3].0)
+            {
+                return None;
+            }
+            let pushes = extract_atomic_swap_data_pushes_v0(tokens[3].1)?;
+            let secret_size = u32::try_from(pushes.secret_size).ok()?;
+            let lock_time = u64::try_from(pushes.lock_time).ok()?;
+            Some(ParsedSwapSpend {
+                status: SwapStatus::Refunded,
+                recipient_hash160: pushes.recipient_hash160,
+                refund_hash160: pushes.refund_hash160,
+                secret_hash: pushes.secret_hash,
+                secret_size,
+                secret: None,
+                lock_time,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Indexed atomic swap spend record stored in `swap_events` (keyed by `(height, event_idx)`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwapEvent {
+    /// Block height of the redemption or refund transaction.
+    pub height: u32,
+    /// Per-block zero-based atomic swap input index (distinct across multi-input claims).
+    pub event_idx: u32,
+    /// Block Unix timestamp of the redemption or refund transaction.
+    pub time: u32,
+    /// Spending (redemption or refund) transaction hash (internal byte order).
+    pub txid: [u8; 32],
+    /// Input index (`vin`) within the spending transaction.
+    pub spend_vin: u32,
+    /// Funded contract transaction hash (internal byte order).
+    pub contract_txid: [u8; 32],
+    /// Funded contract output index (`vout`).
+    pub contract_vout: u32,
+    /// Block height that funded the contract output.
+    pub funding_height: u32,
+    /// Block Unix timestamp of the funding block.
+    pub funding_time: u32,
+    /// Contract value in atoms.
+    pub amount_atoms: u64,
+    /// Swap outcome (`Redeemed` or `Refunded`).
+    pub status: SwapStatus,
+    /// Inferred DCRDEX direction (`Buy`, `Sell`, or `None` when outside DCRDEX locktime windows).
+    pub direction: Option<SwapDirection>,
+    /// Contract CLTV refund locktime.
+    pub lock_time: u64,
+    /// SHA-256 secret hash committed in the contract.
+    pub secret_hash: [u8; 32],
+}
+
+/// Per-UTC-day atomic swap statistics stored in `swap_daily` (keyed by `time / 86_400`).
+///
+/// `buy_*` and `sell_*` track **redeemed** swaps whose locktime falls within DCRDEX's
+/// maker (`buy`) or taker (`sell`) windows; refunded swaps are counted only in `refund_*`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DailySwapStats {
+    /// Number of redeemed atomic swap inputs on this UTC day.
+    pub redeem_count: u64,
+    /// Total redeemed atomic swap volume in atoms on this UTC day.
+    pub redeem_atoms: u64,
+    /// Number of refunded atomic swap inputs on this UTC day.
+    pub refund_count: u64,
+    /// Total refunded atomic swap volume in atoms on this UTC day.
+    pub refund_atoms: u64,
+    /// Number of redeemed swaps inferred as taker buys (maker locked DCR) on this UTC day.
+    pub buy_count: u64,
+    /// Total volume in atoms of redeemed swaps inferred as taker buys on this UTC day.
+    pub buy_atoms: u64,
+    /// Number of redeemed swaps inferred as taker sells (taker locked DCR) on this UTC day.
+    pub sell_count: u64,
+    /// Total volume in atoms of redeemed swaps inferred as taker sells on this UTC day.
+    pub sell_atoms: u64,
+}
+
+impl DailySwapStats {
+    /// Combined redeemed and refunded atomic swap input count for the day.
+    #[inline]
+    #[must_use]
+    pub const fn total_count(&self) -> u64 {
+        self.redeem_count.saturating_add(self.refund_count)
+    }
+
+    /// Combined redeemed and refunded atomic swap volume in atoms for the day.
+    #[inline]
+    #[must_use]
+    pub const fn total_atoms(&self) -> u64 {
+        self.redeem_atoms.saturating_add(self.refund_atoms)
+    }
+
+    /// Returns `true` when no swaps remain in this UTC day bucket.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.redeem_count == 0 && self.refund_count == 0
+    }
+}
+
+/// Global atomic swap summary stored in `meta["swap_summary"]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwapSummary {
+    /// Cumulative redeemed atomic swap inputs.
+    pub total_redeem_count: u64,
+    /// Cumulative redeemed atomic swap volume in atoms.
+    pub total_redeem_atoms: u64,
+    /// Cumulative refunded atomic swap inputs.
+    pub total_refund_count: u64,
+    /// Cumulative refunded atomic swap volume in atoms.
+    pub total_refund_atoms: u64,
+    /// Cumulative redeemed swaps inferred as taker buys.
+    pub total_buy_count: u64,
+    /// Cumulative volume in atoms of redeemed swaps inferred as taker buys.
+    pub total_buy_atoms: u64,
+    /// Cumulative redeemed swaps inferred as taker sells.
+    pub total_sell_count: u64,
+    /// Cumulative volume in atoms of redeemed swaps inferred as taker sells.
+    pub total_sell_atoms: u64,
+    /// Lowest block height containing an indexed atomic swap spend.
+    pub first_swap_height: Option<u32>,
+    /// Highest block height containing an indexed atomic swap spend.
+    pub last_swap_height: Option<u32>,
+}
+
+impl SwapSummary {
+    /// Combined redeemed and refunded atomic swap count.
+    #[inline]
+    #[must_use]
+    pub const fn total_swap_count(&self) -> u64 {
+        self.total_redeem_count
+            .saturating_add(self.total_refund_count)
+    }
+
+    /// Combined redeemed and refunded atomic swap volume in atoms.
+    #[inline]
+    #[must_use]
+    pub const fn total_swap_atoms(&self) -> u64 {
+        self.total_redeem_atoms
+            .saturating_add(self.total_refund_atoms)
+    }
+
+    /// Share of classified redeemed volume attributable to taker buys (`0.0..=100.0`).
+    #[inline]
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn buy_volume_percent(&self) -> f64 {
+        let classified = self.total_buy_atoms.saturating_add(self.total_sell_atoms);
+        if classified == 0 {
+            0.0
+        } else {
+            ((self.total_buy_atoms as f64 / classified as f64) * 100.0).clamp(0.0, 100.0)
+        }
+    }
+}
+
+/// Compact per-input swap undo item stored inside [`BlockSwapUndo`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwapUndoEvent {
+    /// Per-block swap event index matching the key `(height, event_idx)` in `swap_events`.
+    pub event_idx: u32,
+    /// Swap outcome (`Redeemed` or `Refunded`).
+    pub status: SwapStatus,
+    /// Inferred DCRDEX direction.
+    pub direction: Option<SwapDirection>,
+    /// Contract amount in atoms.
+    pub amount_atoms: u64,
+}
+
+/// Rolling per-block atomic swap undo record stored in `swap_undo` (only for blocks
+/// containing at least one atomic swap spend).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockSwapUndo {
+    /// UTC day bucket (`header.timestamp / 86_400`).
+    pub day: u32,
+    /// Swap events recorded by this block's regular tree.
+    pub events: Vec<SwapUndoEvent>,
+}
+
+/// Role of a transaction in an atomic swap annotation returned by transaction inspection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TxSwapRole {
+    /// This transaction funded an atomic swap P2SH contract output (identified via its spend).
+    Contract,
+    /// This transaction redeemed an atomic swap contract output by revealing the secret.
+    Redeem,
+    /// This transaction refunded an expired atomic swap contract output.
+    Refund,
+}
+
+impl TxSwapRole {
+    /// Human-readable display label.
+    #[inline]
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Contract => "Contract",
+            Self::Redeem => "Redemption",
+            Self::Refund => "Refund",
+        }
+    }
+
+    /// Stable JSON API identifier.
+    #[inline]
+    #[must_use]
+    pub const fn api_name(self) -> &'static str {
+        match self {
+            Self::Contract => "contract",
+            Self::Redeem => "redeem",
+            Self::Refund => "refund",
+        }
+    }
+}
+
+/// On-demand atomic swap metadata extracted for a transaction detail view or API response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxSwapAnnotation {
+    /// Role played by the inspected transaction (`Contract`, `Redeem`, or `Refund`).
+    pub role: TxSwapRole,
+    /// Outcome of the swap (`Redeemed` or `Refunded`).
+    pub status: SwapStatus,
+    /// Input index on the inspected transaction (set for `Redeem` and `Refund`).
+    pub vin: Option<u32>,
+    /// Output index on the inspected transaction (set for `Contract`).
+    pub vout: Option<u32>,
+    /// Funding contract transaction hash (internal byte order).
+    pub contract_txid: [u8; 32],
+    /// Funding contract output index.
+    pub contract_vout: u32,
+    /// Spending (redemption or refund) transaction hash (internal byte order).
+    pub spend_txid: [u8; 32],
+    /// Spending transaction input index.
+    pub spend_vin: u32,
+    /// Block height that funded the contract, if confirmed.
+    pub funding_height: Option<u32>,
+    /// Block Unix timestamp of the funding block, if confirmed.
+    pub funding_time: Option<u32>,
+    /// Block height of the spending transaction, if confirmed.
+    pub spend_height: Option<u32>,
+    /// Contract value in atoms.
+    pub amount_atoms: u64,
+    /// Inferred DCRDEX direction (`Buy`, `Sell`, or `None`).
+    pub direction: Option<SwapDirection>,
+    /// Contract CLTV refund locktime.
+    pub lock_time: u64,
+    /// SHA-256 hash of the atomic swap secret.
+    pub secret_hash: [u8; 32],
+    /// Revealed secret bytes (present when `status == SwapStatus::Redeemed`).
+    pub secret: Option<Vec<u8>>,
+    /// Formatted Decred recipient address from the contract's `OP_IF` branch.
+    pub recipient_address: Option<String>,
+    /// Formatted Decred refund address from the contract's `OP_ELSE` branch.
+    pub refund_address: Option<String>,
+}
+
 /// Persisted P2P node record stored in `crawler.redb`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrawledNode {
@@ -1483,5 +1946,171 @@ mod tests {
             None
         );
         assert_eq!(is_mixed_split_tx(&split_tx, 0), None);
+    }
+
+    fn decode_hex_bytes(s: &str) -> Vec<u8> {
+        assert!(s.len().is_multiple_of(2));
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn extract_swap_parses_real_mainnet_redeem_and_synthetic_refund() {
+        use dcroxide_txscript::ScriptBuilder;
+
+        // Real Decred mainnet block 1,146,360 atomic swap redemption
+        // (tx 350ba7b6a748317f811bc5f669c44a633fc255dd6ed1865761eaae8806f94205,
+        // spending 40 DCR contract e224a6ee8e0bbd0e3c3fb665940ec47f860cf6a75de005258464bc460c5cb028:0).
+        let sig = decode_hex_bytes(
+            "30450221009c1472b88d018f38d72e9be5a3540aec171aaa98cb9b40747df55ebe970ce86f02206e0ad01e82dcf5e12921d6dda4fcb3c0f3735babb50026f88fbc233f9a560cae01",
+        );
+        let pubkey =
+            decode_hex_bytes("02bf2b96456983b55c2964221da1dfa58ef98680c3aace6dd9baf81558102186be");
+        let secret =
+            decode_hex_bytes("86a1785f2d2eda4087585d8c02cb3d90f3bf1d56664d4f6a1830ddd3b28d347b");
+        let contract = decode_hex_bytes(
+            "6382012088c020c2fa2b7aba2e7b21cb2be2c79d266f226debee8d44a497f47a0863c7c0308c678876a91464be69008e4113d141df5957cde881307210f4dd670422e4386bb17576a91424224e031108b43e041c6c26994c24780b428c086888ac",
+        );
+        assert_eq!(contract.len(), 97);
+        // Verify contract hashes to mainnet P2SH DcqAN9fTSZMRFrySnuEXJ6osUjP5LYXbQK3.
+        assert_eq!(
+            hash160(&contract),
+            decode_hex_bytes("c2306a9e6ada29b575039673b8c4385012f6ba86").as_slice()
+        );
+
+        let redeem_sig_script = ScriptBuilder::new()
+            .add_data(&sig)
+            .add_data(&pubkey)
+            .add_data(&secret)
+            .add_op(OP_1)
+            .add_data(&contract)
+            .script()
+            .unwrap();
+        let parsed = extract_swap_from_sig_script(&redeem_sig_script)
+            .expect("mainnet atomic swap redeem must parse");
+        assert_eq!(parsed.status, SwapStatus::Redeemed);
+        assert_eq!(parsed.secret_size, 32);
+        assert_eq!(parsed.secret.as_deref(), Some(secret.as_slice()));
+        assert_eq!(parsed.lock_time, 0x6b38_e422);
+        assert_eq!(
+            parsed.secret_hash,
+            decode_hex_bytes("c2fa2b7aba2e7b21cb2be2c79d266f226debee8d44a497f47a0863c7c0308c67")
+                .as_slice()
+        );
+        assert_eq!(
+            parsed.recipient_hash160,
+            decode_hex_bytes("64be69008e4113d141df5957cde881307210f4dd").as_slice()
+        );
+        assert_eq!(
+            parsed.refund_hash160,
+            decode_hex_bytes("24224e031108b43e041c6c26994c24780b428c08").as_slice()
+        );
+
+        // Refund layout for the same contract: <sig> <pubkey> OP_0 <contract>.
+        let refund_sig_script = ScriptBuilder::new()
+            .add_data(&sig)
+            .add_data(&pubkey)
+            .add_op(OP_0)
+            .add_data(&contract)
+            .script()
+            .unwrap();
+        let refunded = extract_swap_from_sig_script(&refund_sig_script)
+            .expect("atomic swap refund must parse");
+        assert_eq!(refunded.status, SwapStatus::Refunded);
+        assert_eq!(refunded.secret, None);
+        assert_eq!(refunded.lock_time, 0x6b38_e422);
+        assert_eq!(refunded.secret_hash, parsed.secret_hash);
+
+        // Reject wrong secret length on redeem.
+        let bad_secret_sig_script = ScriptBuilder::new()
+            .add_data(&sig)
+            .add_data(&pubkey)
+            .add_data(&secret[..16])
+            .add_op(OP_1)
+            .add_data(&contract)
+            .script()
+            .unwrap();
+        assert_eq!(extract_swap_from_sig_script(&bad_secret_sig_script), None);
+
+        // Reject trailing extra push or wrong branch op.
+        let extra_push = ScriptBuilder::new()
+            .add_data(&sig)
+            .add_data(&pubkey)
+            .add_data(&secret)
+            .add_op(OP_1)
+            .add_data(&contract)
+            .add_op(OP_0)
+            .script()
+            .unwrap();
+        assert_eq!(extract_swap_from_sig_script(&extra_push), None);
+
+        let wrong_branch = ScriptBuilder::new()
+            .add_data(&sig)
+            .add_data(&pubkey)
+            .add_op(OP_2)
+            .add_data(&contract)
+            .script()
+            .unwrap();
+        assert_eq!(extract_swap_from_sig_script(&wrong_branch), None);
+
+        // Reject non-swap P2SH redeem script of similar length.
+        let non_swap = ScriptBuilder::new()
+            .add_data(&sig)
+            .add_data(&pubkey)
+            .add_op(OP_0)
+            .add_data(&[0x51u8; 97])
+            .script()
+            .unwrap();
+        assert_eq!(extract_swap_from_sig_script(&non_swap), None);
+    }
+
+    #[test]
+    fn dex_swap_direction_respects_locktime_windows_and_height_threshold() {
+        let funding_time: u32 = 1_700_000_000;
+        // Block-height locktime (< 500,000,000) is always unknown.
+        assert_eq!(infer_dex_swap_direction(499_999_999, funding_time), None);
+        assert_eq!(infer_dex_swap_direction(0, funding_time), None);
+        // Missing funding timestamp or expired locktime (< funding_time) is unknown.
+        assert_eq!(
+            infer_dex_swap_direction(u64::from(funding_time) + 8 * 3_600, 0),
+            None
+        );
+        assert_eq!(
+            infer_dex_swap_direction(u64::from(funding_time) - 1, funding_time),
+            None
+        );
+        // <= 12h => Sell (taker locked DCR, DCRDEX 8h window).
+        assert_eq!(
+            infer_dex_swap_direction(u64::from(funding_time) + 8 * 3_600, funding_time),
+            Some(SwapDirection::Sell)
+        );
+        assert_eq!(
+            infer_dex_swap_direction(u64::from(funding_time) + 12 * 3_600, funding_time),
+            Some(SwapDirection::Sell)
+        );
+        // (12h, 21h] => Buy (maker locked DCR, DCRDEX 20h window).
+        assert_eq!(
+            infer_dex_swap_direction(u64::from(funding_time) + 12 * 3_600 + 1, funding_time),
+            Some(SwapDirection::Buy)
+        );
+        assert_eq!(
+            infer_dex_swap_direction(u64::from(funding_time) + 20 * 3_600, funding_time),
+            Some(SwapDirection::Buy)
+        );
+        assert_eq!(
+            infer_dex_swap_direction(u64::from(funding_time) + 21 * 3_600, funding_time),
+            Some(SwapDirection::Buy)
+        );
+        // > 21h => None (e.g. non-DCRDEX 24h / 48h contracts).
+        assert_eq!(
+            infer_dex_swap_direction(u64::from(funding_time) + 21 * 3_600 + 1, funding_time),
+            None
+        );
+        assert_eq!(
+            infer_dex_swap_direction(u64::from(funding_time) + 48 * 3_600, funding_time),
+            None
+        );
     }
 }

@@ -10,10 +10,12 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use dcrdata_crawler::{NetworkNode, NetworkSummary, RankedCount};
 use dcrdata_db::{
-    AddrKey, AgendaSummary, BlockMeta, CSPP_DENOM_EXPONENTS, CSPP_DENOMINATIONS, MixTxKind, TxKind,
+    AddrKey, AgendaSummary, BlockMeta, CSPP_DENOM_EXPONENTS, CSPP_DENOMINATIONS,
+    MIN_SWAP_SIG_SCRIPT_LEN, MixTxKind, SwapDirection, SwapStatus, TxKind, TxSwapRole,
     classify_mix_tx, classify_tx,
 };
 use dcroxide_chainhash::Hash;
+use dcroxide_txscript::LOCK_TIME_THRESHOLD;
 use dcroxide_txscript::stdaddr::decode_address_v0;
 use dcroxide_wire::MsgTx;
 use serde::Deserialize;
@@ -711,6 +713,60 @@ pub async fn mempool_page(State(state): State<AppState>) -> Response {
 
 // ── Transaction Detail (/tx/{txid}) ──────────────────────────────────────────
 
+const fn swap_status_badge_class(status: SwapStatus) -> &'static str {
+    match status {
+        SwapStatus::Redeemed => "badge badge-teal",
+        SwapStatus::Refunded => "badge badge-amber",
+    }
+}
+
+const fn swap_direction_badge_class(dir: SwapDirection) -> &'static str {
+    match dir {
+        SwapDirection::Buy => "badge badge-teal",
+        SwapDirection::Sell => "badge badge-rose",
+    }
+}
+
+const fn swap_role_badge_class(role: TxSwapRole) -> &'static str {
+    match role {
+        TxSwapRole::Contract => "badge badge-blue",
+        TxSwapRole::Redeem => "badge badge-teal",
+        TxSwapRole::Refund => "badge badge-amber",
+    }
+}
+
+fn fmt_swap_lock_time(lock_time: u64) -> String {
+    if lock_time >= LOCK_TIME_THRESHOLD as u64 {
+        fmt_utc(lock_time)
+    } else {
+        format!("Block #{}", fmt_int(lock_time))
+    }
+}
+
+struct TxSwapRow {
+    role_label: &'static str,
+    role_badge_class: &'static str,
+    status_label: &'static str,
+    status_badge_class: &'static str,
+    direction_label: Option<&'static str>,
+    direction_badge_class: &'static str,
+    contract_txid: String,
+    contract_txid_short: String,
+    contract_vout: u32,
+    spend_txid: String,
+    spend_txid_short: String,
+    spend_vin: u32,
+    funding_height: Option<u32>,
+    spend_height: Option<u32>,
+    amount_dcr: String,
+    lock_time_display: String,
+    secret_hash: String,
+    secret_hex: Option<String>,
+    recipient_address: Option<String>,
+    refund_address: Option<String>,
+    is_contract: bool,
+}
+
 struct TxInputRow {
     index: usize,
     special_label: Option<&'static str>,
@@ -719,6 +775,7 @@ struct TxInputRow {
     prev_vout: u32,
     prev_tree: &'static str,
     value_dcr: String,
+    swap_badge: Option<(&'static str, &'static str)>,
 }
 
 struct TxOutputRow {
@@ -726,6 +783,7 @@ struct TxOutputRow {
     value_dcr: String,
     script_kind: &'static str,
     is_mixed: bool,
+    swap_badge: Option<(&'static str, &'static str)>,
     address: Option<String>,
     spent_by: Option<String>,
     spent_by_short: Option<String>,
@@ -749,6 +807,9 @@ struct TxDetailTemplate {
     mix_denom_dcr: Option<String>,
     mix_count: Option<u32>,
     mix_volume_dcr: Option<String>,
+    swap_badge_label: Option<String>,
+    swap_badge_class: &'static str,
+    swaps: Vec<TxSwapRow>,
     disapproved: bool,
     version: u16,
     lock_time: u32,
@@ -777,57 +838,61 @@ pub async fn tx_detail(State(state): State<AppState>, Path(txid_str): Path<Strin
     let state_bg = state.clone();
     let Ok(loaded) = tokio::task::spawn_blocking(move || {
         let summary = state_bg.store.chain_summary().unwrap_or_default();
-        let loaded_tx = if let Ok(Some((loc, tx))) = state_bg.store.read_tx(&txid) {
-            let bmeta = state_bg.store.get_block_meta(loc.height).ok().flatten();
-            let bhash = bmeta.as_ref().map(|m| Hash(m.hash).to_string());
-            let btime = bmeta
-                .as_ref()
-                .map_or_else(|| "—".into(), |m| fmt_utc(u64::from(m.time)));
-            let sbits = bmeta.as_ref().map_or(0, |m| m.sbits);
-            (
-                !loc.disapproved,
-                Some(loc.height),
-                bhash,
-                btime,
-                if loc.tree == 0 { "Regular" } else { "Stake" },
-                loc.tx_kind,
-                loc.disapproved,
-                loc.total_in_atoms,
-                loc.total_out_atoms,
-                loc.fee_atoms,
-                sbits,
-                tx,
-            )
-        } else {
-            let entry = state_bg.mempool.get(&txid)?;
-            let tree = if matches!(
-                entry.tx_kind,
-                TxKind::Ticket
-                    | TxKind::Vote
-                    | TxKind::Revocation
-                    | TxKind::TreasuryBase
-                    | TxKind::TreasuryAdd
-                    | TxKind::TreasurySpend
-            ) {
-                "Stake"
+        let (loaded_tx, tx_loc, block_time_u32) =
+            if let Ok(Some((loc, tx))) = state_bg.store.read_tx(&txid) {
+                let bmeta = state_bg.store.get_block_meta(loc.height).ok().flatten();
+                let bhash = bmeta.as_ref().map(|m| Hash(m.hash).to_string());
+                let btime_u32 = bmeta.as_ref().map(|m| m.time);
+                let btime = bmeta
+                    .as_ref()
+                    .map_or_else(|| "—".into(), |m| fmt_utc(u64::from(m.time)));
+                let sbits = bmeta.as_ref().map_or(0, |m| m.sbits);
+                let row = (
+                    !loc.disapproved,
+                    Some(loc.height),
+                    bhash,
+                    btime,
+                    if loc.tree == 0 { "Regular" } else { "Stake" },
+                    loc.tx_kind,
+                    loc.disapproved,
+                    loc.total_in_atoms,
+                    loc.total_out_atoms,
+                    loc.fee_atoms,
+                    sbits,
+                    tx,
+                );
+                (row, Some(loc), btime_u32)
             } else {
-                "Regular"
+                let entry = state_bg.mempool.get(&txid)?;
+                let tree = if matches!(
+                    entry.tx_kind,
+                    TxKind::Ticket
+                        | TxKind::Vote
+                        | TxKind::Revocation
+                        | TxKind::TreasuryBase
+                        | TxKind::TreasuryAdd
+                        | TxKind::TreasurySpend
+                ) {
+                    "Stake"
+                } else {
+                    "Regular"
+                };
+                let row = (
+                    false,
+                    None,
+                    None,
+                    fmt_utc(entry.first_seen),
+                    tree,
+                    entry.tx_kind,
+                    false,
+                    entry.total_in_atoms,
+                    entry.total_out_atoms,
+                    entry.fee_atoms,
+                    summary.current_sbits as i64,
+                    entry.tx.clone(),
+                );
+                (row, None, None)
             };
-            (
-                false,
-                None,
-                None,
-                fmt_utc(entry.first_seen),
-                tree,
-                entry.tx_kind,
-                false,
-                entry.total_in_atoms,
-                entry.total_out_atoms,
-                entry.fee_atoms,
-                summary.current_sbits as i64,
-                entry.tx.clone(),
-            )
-        };
 
         let tip = summary.indexed_height.unwrap_or(0);
         let spent_outputs = if loaded_tx.0 {
@@ -846,7 +911,28 @@ pub async fn tx_detail(State(state): State<AppState>, Path(txid_str): Path<Strin
         } else {
             vec![false; loaded_tx.11.tx_out.len()]
         };
-        Some((loaded_tx, tip, spent_outputs, mixed_flags))
+        let should_inspect_swaps = loaded_tx.4 == "Regular"
+            && (tx_loc.is_some()
+                || loaded_tx
+                    .11
+                    .tx_in
+                    .iter()
+                    .any(|inp| inp.signature_script.len() >= MIN_SWAP_SIG_SCRIPT_LEN));
+        let swap_annotations = if should_inspect_swaps {
+            state_bg
+                .store
+                .inspect_tx_swaps(
+                    &txid,
+                    &loaded_tx.11,
+                    tx_loc.as_ref(),
+                    block_time_u32,
+                    &spent_outputs,
+                )
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        Some((loaded_tx, tip, spent_outputs, mixed_flags, swap_annotations))
     })
     .await
     else {
@@ -871,6 +957,7 @@ pub async fn tx_detail(State(state): State<AppState>, Path(txid_str): Path<Strin
         tip,
         spent_outputs,
         mixed_flags,
+        swap_annotations,
     )) = loaded
     else {
         return not_found(
@@ -883,6 +970,53 @@ pub async fn tx_detail(State(state): State<AppState>, Path(txid_str): Path<Strin
     let mix_info = (tree_label == "Regular" && kind == TxKind::Regular)
         .then(|| classify_mix_tx(&tx, sbits))
         .flatten();
+
+    let (swap_badge_label, swap_badge_class) = match swap_annotations.as_slice() {
+        [] => (None, "badge badge-blue"),
+        [single] => {
+            let lbl = match single.role {
+                TxSwapRole::Contract => "Atomic Swap Contract",
+                TxSwapRole::Redeem => "Atomic Swap Redemption",
+                TxSwapRole::Refund => "Atomic Swap Refund",
+            };
+            (Some(lbl.to_string()), swap_role_badge_class(single.role))
+        }
+        many => (
+            Some(format!("Atomic Swaps ({})", many.len())),
+            swap_role_badge_class(many[0].role),
+        ),
+    };
+
+    let swaps: Vec<TxSwapRow> = swap_annotations
+        .iter()
+        .map(|ann| {
+            let contract_txid = Hash(ann.contract_txid).to_string();
+            let spend_txid = Hash(ann.spend_txid).to_string();
+            TxSwapRow {
+                role_label: ann.role.label(),
+                role_badge_class: swap_role_badge_class(ann.role),
+                status_label: ann.status.label(),
+                status_badge_class: swap_status_badge_class(ann.status),
+                direction_label: ann.direction.map(SwapDirection::label),
+                direction_badge_class: ann.direction.map_or("badge", swap_direction_badge_class),
+                contract_txid_short: short_hash(&contract_txid),
+                contract_txid,
+                contract_vout: ann.contract_vout,
+                spend_txid_short: short_hash(&spend_txid),
+                spend_txid,
+                spend_vin: ann.spend_vin,
+                funding_height: ann.funding_height,
+                spend_height: ann.spend_height,
+                amount_dcr: fmt_dcr(ann.amount_atoms),
+                lock_time_display: fmt_swap_lock_time(ann.lock_time),
+                secret_hash: hex::encode(ann.secret_hash),
+                secret_hex: ann.secret.as_deref().map(hex::encode),
+                recipient_address: ann.recipient_address.clone(),
+                refund_address: ann.refund_address.clone(),
+                is_contract: ann.role == TxSwapRole::Contract,
+            }
+        })
+        .collect();
 
     let confirmations = if confirmed {
         block_height.map_or(0, |h| tip.saturating_sub(h).saturating_add(1))
@@ -909,6 +1043,10 @@ pub async fn tx_detail(State(state): State<AppState>, Path(txid_str): Path<Strin
                 None
             };
             let prev_txid = op.hash.to_string();
+            let swap_badge = swap_annotations
+                .iter()
+                .find(|ann| ann.vin == Some(idx as u32))
+                .map(|ann| (ann.role.label(), swap_role_badge_class(ann.role)));
             TxInputRow {
                 index: idx,
                 special_label,
@@ -917,6 +1055,7 @@ pub async fn tx_detail(State(state): State<AppState>, Path(txid_str): Path<Strin
                 prev_vout: op.index,
                 prev_tree: if op.tree == 0 { "Regular" } else { "Stake" },
                 value_dcr: fmt_dcr(inp.value_in.max(0) as u64),
+                swap_badge,
             }
         })
         .collect();
@@ -936,11 +1075,16 @@ pub async fn tx_detail(State(state): State<AppState>, Path(txid_str): Path<Strin
             let val_atoms = out.value.max(0) as u64;
             let is_mixed = mixed_flags.get(idx).copied().unwrap_or(false)
                 || mix_info.is_some_and(|m| val_atoms == m.denom_atoms);
+            let swap_badge = swap_annotations
+                .iter()
+                .find(|ann| ann.vout == Some(idx as u32))
+                .map(|_| ("Swap Contract", "badge badge-blue"));
             TxOutputRow {
                 index: idx,
                 value_dcr: fmt_dcr(val_atoms),
                 script_kind: script_kind_label(script_kind),
                 is_mixed,
+                swap_badge,
                 address,
                 spent_by: spent,
                 spent_by_short,
@@ -980,6 +1124,9 @@ pub async fn tx_detail(State(state): State<AppState>, Path(txid_str): Path<Strin
         mix_denom_dcr: mix_info.map(|m| fmt_dcr(m.denom_atoms)),
         mix_count: mix_info.map(|m| m.mix_count),
         mix_volume_dcr: mix_info.map(|m| fmt_dcr(m.mixed_volume_atoms())),
+        swap_badge_label,
+        swap_badge_class,
+        swaps,
         disapproved,
         version: tx.version,
         lock_time: tx.lock_time,
@@ -1523,6 +1670,234 @@ pub async fn privacy_page(State(state): State<AppState>) -> Response {
         last_mix_height: mix.last_mix_height,
         charts,
         denominations,
+        recent_events,
+    })
+}
+
+// ── Atomic Swaps (/swaps) ────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct SwapsQuery {
+    from: Option<u32>,
+}
+
+struct SwapEventRow {
+    height: u32,
+    txid: String,
+    txid_short: String,
+    spend_vin: u32,
+    contract_txid: String,
+    contract_txid_short: String,
+    contract_vout: u32,
+    amount_dcr: String,
+    status_label: &'static str,
+    status_badge_class: &'static str,
+    direction_label: Option<&'static str>,
+    direction_badge_class: &'static str,
+    lock_time_display: String,
+    time_utc: String,
+}
+
+#[derive(Template)]
+#[template(path = "swaps.html")]
+struct SwapsTemplate {
+    chrome: Chrome,
+    total_redeem_dcr: String,
+    total_redeem_usd: Option<String>,
+    total_redeem_count: u64,
+    total_refund_dcr: String,
+    total_refund_count: u64,
+    refund_rate_pct: String,
+    total_buy_dcr: String,
+    total_buy_count: u64,
+    total_sell_dcr: String,
+    total_sell_count: u64,
+    buy_pct: String,
+    sell_pct: String,
+    buy_bar_pct: String,
+    latest_day_redeem_dcr: String,
+    latest_day_redeem_count: u64,
+    latest_day_refund_count: u64,
+    latest_day_buy_dcr: String,
+    latest_day_buy_count: u64,
+    latest_day_sell_dcr: String,
+    latest_day_sell_count: u64,
+    swap_day_count: usize,
+    first_swap_height: Option<u32>,
+    last_swap_height: Option<u32>,
+    from_height: Option<u32>,
+    next_from_height: Option<u32>,
+    charts: Vec<ChartCard>,
+    recent_events: Vec<SwapEventRow>,
+}
+
+enum SwapChartFmt {
+    Dcr,
+    Int,
+}
+
+#[allow(clippy::cast_precision_loss)]
+pub async fn swaps_page(State(state): State<AppState>, Query(q): Query<SwapsQuery>) -> Response {
+    const PAGE_SIZE: usize = 50;
+
+    let from_height = q.from;
+    let store = Arc::clone(&state.store);
+    let (swaps, daily, mut recent_raw) = tokio::task::spawn_blocking(move || {
+        let swaps = store.swap_summary().unwrap_or_default();
+        let daily = store.list_daily_swap_stats_arc().unwrap_or_default();
+        let recent_raw = store
+            .list_swap_events(from_height, PAGE_SIZE + 1)
+            .unwrap_or_default();
+        (swaps, daily, recent_raw)
+    })
+    .await
+    .unwrap_or_default();
+
+    let has_more = recent_raw.len() > PAGE_SIZE;
+    recent_raw.truncate(PAGE_SIZE);
+    let next_from_height = if has_more {
+        recent_raw.last().and_then(|ev| ev.height.checked_sub(1))
+    } else {
+        None
+    };
+
+    let latest_day = daily.last().map_or_default(|(_, d)| *d);
+    let total_swaps = swaps.total_swap_count();
+    let refund_rate = if total_swaps > 0 {
+        (swaps.total_refund_count as f64 / total_swaps as f64) * 100.0
+    } else {
+        0.0
+    };
+    let classified_atoms = swaps.total_buy_atoms.saturating_add(swaps.total_sell_atoms);
+    let buy_pct_val = swaps.buy_volume_percent();
+    let sell_pct_val = if classified_atoms > 0 {
+        (100.0 - buy_pct_val).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+
+    let mut charts = Vec::new();
+    if !daily.is_empty() {
+        let vol_vals: Vec<f64> = daily
+            .iter()
+            .map(|(_, d)| (d.redeem_atoms as f64) / 1e8)
+            .collect();
+        let cnt_vals: Vec<f64> = daily.iter().map(|(_, d)| d.redeem_count as f64).collect();
+        let buy_vals: Vec<f64> = daily
+            .iter()
+            .map(|(_, d)| (d.buy_atoms as f64) / 1e8)
+            .collect();
+        let sell_vals: Vec<f64> = daily
+            .iter()
+            .map(|(_, d)| (d.sell_atoms as f64) / 1e8)
+            .collect();
+
+        let specs: [(&'static str, &'static str, Vec<f64>, SwapChartFmt); 4] = [
+            (
+                "Daily Redeemed Volume (DCR)",
+                "#2ed6a1",
+                vol_vals,
+                SwapChartFmt::Dcr,
+            ),
+            (
+                "Daily Redeemed Swaps",
+                "#5ba8ff",
+                cnt_vals,
+                SwapChartFmt::Int,
+            ),
+            (
+                "Daily Inferred Buy Volume (DCR)",
+                "#36c5e0",
+                buy_vals,
+                SwapChartFmt::Dcr,
+            ),
+            (
+                "Daily Inferred Sell Volume (DCR)",
+                "#f06578",
+                sell_vals,
+                SwapChartFmt::Dcr,
+            ),
+        ];
+
+        for (title, color, vals, kind) in specs {
+            let (line_pts, area_pts, min_v, max_v) = build_svg_series(&vals, 600.0, 220.0);
+            let latest = vals.last().copied().unwrap_or(0.0);
+            let fmt = |v: f64| match kind {
+                SwapChartFmt::Dcr => fmt_float(v, 2),
+                SwapChartFmt::Int => fmt_int(v.max(0.0) as u64),
+            };
+            charts.push(ChartCard {
+                title,
+                color,
+                line_pts,
+                area_pts,
+                min_fmt: fmt(min_v),
+                max_fmt: fmt(max_v),
+                latest_fmt: fmt(latest),
+            });
+        }
+    }
+
+    let recent_events: Vec<SwapEventRow> = recent_raw
+        .into_iter()
+        .map(|ev| {
+            let txid = Hash(ev.txid).to_string();
+            let contract_txid = Hash(ev.contract_txid).to_string();
+            SwapEventRow {
+                height: ev.height,
+                txid_short: short_hash(&txid),
+                txid,
+                spend_vin: ev.spend_vin,
+                contract_txid_short: short_hash(&contract_txid),
+                contract_txid,
+                contract_vout: ev.contract_vout,
+                amount_dcr: fmt_dcr(ev.amount_atoms),
+                status_label: ev.status.label(),
+                status_badge_class: swap_status_badge_class(ev.status),
+                direction_label: ev.direction.map(SwapDirection::label),
+                direction_badge_class: ev.direction.map_or("badge", swap_direction_badge_class),
+                lock_time_display: fmt_swap_lock_time(ev.lock_time),
+                time_utc: fmt_utc(u64::from(ev.time)),
+            }
+        })
+        .collect();
+
+    let dcr_usd_val = state
+        .live_price()
+        .as_deref()
+        .and_then(PriceSnapshot::dcr_usd_price);
+    let total_redeem_usd = dcr_usd_val.and_then(|u| {
+        (swaps.total_redeem_atoms > 0).then(|| fmt_atoms_usd(swaps.total_redeem_atoms, u))
+    });
+
+    render_html(&SwapsTemplate {
+        chrome: state.chrome("Atomic Swaps", "swaps"),
+        total_redeem_dcr: fmt_dcr_short(swaps.total_redeem_atoms),
+        total_redeem_usd,
+        total_redeem_count: swaps.total_redeem_count,
+        total_refund_dcr: fmt_dcr_short(swaps.total_refund_atoms),
+        total_refund_count: swaps.total_refund_count,
+        refund_rate_pct: fmt_float(refund_rate, 2),
+        total_buy_dcr: fmt_dcr_short(swaps.total_buy_atoms),
+        total_buy_count: swaps.total_buy_count,
+        total_sell_dcr: fmt_dcr_short(swaps.total_sell_atoms),
+        total_sell_count: swaps.total_sell_count,
+        buy_pct: fmt_float(buy_pct_val, 1),
+        sell_pct: fmt_float(sell_pct_val, 1),
+        buy_bar_pct: format!("{:.1}", buy_pct_val.clamp(0.0, 100.0)),
+        latest_day_redeem_dcr: fmt_dcr_short(latest_day.redeem_atoms),
+        latest_day_redeem_count: latest_day.redeem_count,
+        latest_day_refund_count: latest_day.refund_count,
+        latest_day_buy_dcr: fmt_dcr_short(latest_day.buy_atoms),
+        latest_day_buy_count: latest_day.buy_count,
+        latest_day_sell_dcr: fmt_dcr_short(latest_day.sell_atoms),
+        latest_day_sell_count: latest_day.sell_count,
+        swap_day_count: daily.len(),
+        first_swap_height: swaps.first_swap_height,
+        last_swap_height: swaps.last_swap_height,
+        from_height,
+        next_from_height,
+        charts,
         recent_events,
     })
 }

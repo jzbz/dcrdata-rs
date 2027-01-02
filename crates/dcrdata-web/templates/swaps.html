@@ -1,0 +1,175 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Atomic Swaps</h1>
+    <p class="page-sub">On-chain version-0 P2SH hash time-locked atomic swap redemptions, refunds, daily volume, and inferred DCRDEX buy/sell flow</p>
+  </div>
+  <div class="flex">
+    <a class="btn" href="/charts">All Charts</a>
+    <a class="btn" href="/api/v1/swaps">JSON</a>
+  </div>
+</div>
+
+<section class="kpi-grid kpi-grid-3">
+  <div class="kpi">
+    <div class="label">Total Redeemed Volume</div>
+    <div class="value">{{ total_redeem_dcr }} <span class="text-muted" style="font-size:13px">DCR</span></div>
+    <div class="sub">{% if let Some(u) = total_redeem_usd %}≈ {{ u }} · {% endif %}{{ total_redeem_count|commas }} redeemed swaps</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Total Refunded Volume</div>
+    <div class="value">{{ total_refund_dcr }} <span class="text-muted" style="font-size:13px">DCR</span></div>
+    <div class="sub">{{ total_refund_count|commas }} refunds · {{ refund_rate_pct }}% refund rate</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Inferred Buy / Sell Split</div>
+    <div class="value">{{ buy_pct }}% <span class="text-muted" style="font-size:13px">Buy</span> / {{ sell_pct }}% <span class="text-muted" style="font-size:13px">Sell</span></div>
+    <div class="sub">{{ total_buy_dcr }} DCR ({{ total_buy_count|commas }}) vs {{ total_sell_dcr }} DCR ({{ total_sell_count|commas }})</div>
+    <div class="bar mt-2"><div class="bar-fill" style="width:{{ buy_bar_pct }}%"></div></div>
+  </div>
+  <div class="kpi">
+    <div class="label">Latest UTC Day Volume</div>
+    <div class="value">{{ latest_day_redeem_dcr }} <span class="text-muted" style="font-size:13px">DCR</span></div>
+    <div class="sub">{{ latest_day_redeem_count|commas }} redeems · {{ latest_day_refund_count|commas }} refunds</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Latest UTC Day Buy / Sell</div>
+    <div class="value">{{ latest_day_buy_dcr }} <span class="text-muted" style="font-size:13px">/</span> {{ latest_day_sell_dcr }} <span class="text-muted" style="font-size:13px">DCR</span></div>
+    <div class="sub">{{ latest_day_buy_count|commas }} buys · {{ latest_day_sell_count|commas }} sells</div>
+  </div>
+  <div class="kpi">
+    <div class="label">Indexed Swap Span</div>
+    <div class="value">{{ swap_day_count|commas }} <span class="text-muted" style="font-size:13px">days</span></div>
+    <div class="sub">
+      {% if let Some(fh) = first_swap_height %}
+        From <a class="link mono" href="/block/{{ fh }}">#{{ fh|commas }}</a>
+        {% if let Some(lh) = last_swap_height %}
+          to <a class="link mono" href="/block/{{ lh }}">#{{ lh|commas }}</a>
+        {% endif %}
+      {% else %}
+        No atomic swaps indexed yet
+      {% endif %}
+    </div>
+  </div>
+</section>
+
+{% if charts.is_empty() %}
+<section class="panel">
+  <div class="panel-head"><h2>Atomic Swap History Charts</h2></div>
+  <div class="empty">No on-chain atomic swap history indexed yet.</div>
+</section>
+{% else %}
+<div class="grid-2">
+  {% for c in charts %}
+  <section class="panel">
+    <div class="panel-head">
+      <h2>{{ c.title }}</h2>
+      <span class="mono" style="font-weight:600">{{ c.latest_fmt }}</span>
+    </div>
+    <div class="panel-body">
+      <svg class="chart-svg" viewBox="0 0 600 220" preserveAspectRatio="none" role="img" aria-label="{{ c.title }}">
+        <polygon points="{{ c.area_pts }}" fill="{{ c.color }}" fill-opacity="0.16"/>
+        <polyline points="{{ c.line_pts }}" fill="none" stroke="{{ c.color }}" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
+      </svg>
+      <div class="flex mt-2" style="justify-content:space-between;font-size:12px">
+        <span class="text-muted mono">Min: {{ c.min_fmt }}</span>
+        <span class="text-muted mono">Max: {{ c.max_fmt }}</span>
+      </div>
+    </div>
+  </section>
+  {% endfor %}
+</div>
+{% endif %}
+
+<section class="panel">
+  <div class="panel-head"><h2>Atomic Swap Protocol &amp; Direction Heuristic</h2></div>
+  <div class="panel-body kv-grid">
+    <div class="kv"><div class="k">Coverage</div><div class="v">All on-chain v0 P2SH atomic swaps using the standard SHA-256 HTLC contract (not limited to DCRDEX trades)</div></div>
+    <div class="kv"><div class="k">Counting Unit</div><div class="v">Counted per spending input in approved regular-tree transactions; funded contracts appear once redeemed (<code>OP_1</code>) or refunded (<code>OP_0</code>)</div></div>
+    <div class="kv"><div class="k">DCRDEX Direction Heuristic</div><div class="v">Computed from <code>lock_time − funding_time</code>: ≤ 12h → <strong>Sell</strong> (taker 8h lock), 12h–21h → <strong>Buy</strong> (maker 20h lock), outside or block-height locktime → unknown</div></div>
+    <div class="kv"><div class="k">Buy / Sell Totals</div><div class="v">Aggregate buy/sell counters include redeemed swaps only; refunded swaps remain in refund totals and retain their inferred direction per event</div></div>
+    <div class="kv">
+      <div class="k">First Indexed Swap</div>
+      <div class="v mono">
+        {% if let Some(h) = first_swap_height %}
+          <a class="link" href="/block/{{ h }}">#{{ h|commas }}</a>
+        {% else %}
+          —
+        {% endif %}
+      </div>
+    </div>
+    <div class="kv">
+      <div class="k">Latest Indexed Swap</div>
+      <div class="v mono">
+        {% if let Some(h) = last_swap_height %}
+          <a class="link" href="/block/{{ h }}">#{{ h|commas }}</a>
+        {% else %}
+          —
+        {% endif %}
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>Recent Atomic Swaps</h2>
+    <div class="flex" style="align-items:center;gap:8px">
+      <span class="text-muted mono" style="font-size:12px">
+        {% if let Some(fh) = from_height %}
+          Up to #{{ fh|commas }} · {{ recent_events.len()|commas }} shown
+        {% else %}
+          Latest {{ recent_events.len()|commas }}
+        {% endif %}
+      </span>
+      {% if from_height.is_some() %}
+        <a class="btn" href="/swaps">← Latest</a>
+      {% endif %}
+      {% if let Some(next_h) = next_from_height %}
+        <a class="btn" href="/swaps?from={{ next_h }}">Older →</a>
+      {% endif %}
+    </div>
+  </div>
+  {% if recent_events.is_empty() %}
+    <div class="empty">No atomic swap redemptions or refunds indexed in this range.</div>
+  {% else %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+        <tr>
+          <th>Block</th>
+          <th>Status</th>
+          <th>Direction</th>
+          <th>Spending Tx</th>
+          <th>Contract Outpoint</th>
+          <th class="num">Amount (DCR)</th>
+          <th>Locktime</th>
+          <th>Time</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for ev in recent_events %}
+        <tr>
+          <td class="mono"><a class="link" href="/block/{{ ev.height }}">#{{ ev.height|commas }}</a></td>
+          <td><span class="{{ ev.status_badge_class }}">{{ ev.status_label }}</span></td>
+          <td>
+            {% if let Some(dl) = ev.direction_label %}
+              <span class="{{ ev.direction_badge_class }}">{{ dl }}</span>
+            {% else %}
+              <span class="text-muted">—</span>
+            {% endif %}
+          </td>
+          <td class="mono"><a class="link" href="/tx/{{ ev.txid }}">{{ ev.txid_short }}:{{ ev.spend_vin }}</a></td>
+          <td class="mono"><a class="link" href="/tx/{{ ev.contract_txid }}">{{ ev.contract_txid_short }}:{{ ev.contract_vout }}</a></td>
+          <td class="num">{{ ev.amount_dcr }}</td>
+          <td class="mono text-muted" style="font-size:12px">{{ ev.lock_time_display }}</td>
+          <td class="mono text-muted" style="font-size:12px">{{ ev.time_utc }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

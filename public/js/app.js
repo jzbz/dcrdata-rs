@@ -420,6 +420,7 @@ wireJsonForm('tool-verify-form', 'tool-verify-out', '/api/v1/tools/verify-messag
     { title: 'Mempool', subtitle: 'Live unconfirmed transactions & fee rates', href: '/mempool', group: 'Pages', chip: 'Page', chord: 'm', keywords: 'unconfirmed tx pending' },
     { title: 'Staking', subtitle: 'Ticket pool, ticket price & PoS voting', href: '/staking', group: 'Pages', chip: 'Page', chord: 's', keywords: 'pos tickets votes' },
     { title: 'Privacy', subtitle: 'StakeShuffle CoinShuffle++ mixing & anonymity set', href: '/privacy', group: 'Pages', chip: 'Page', chord: 'p', keywords: 'mix coinshuffle cspp anonymity' },
+    { title: 'Atomic Swaps', subtitle: 'On-chain atomic swap volume, redemptions, refunds & buy/sell split', href: '/swaps', group: 'Pages', chip: 'Page', chord: 'x', keywords: 'swap dex dcrdex atomic htlc redeem refund' },
     { title: 'Treasury', subtitle: 'Decentralized treasury balance, TSpend & TAdd', href: '/treasury', group: 'Pages', chip: 'Page', chord: 't', keywords: 'tspend tadd budget' },
     { title: 'Governance', subtitle: 'On-chain consensus vote agendas & progress', href: '/governance', group: 'Pages', chip: 'Page', chord: 'v', keywords: 'agendas voting' },
     { title: 'Charts', subtitle: 'Historical supply, fees, staking & privacy charts', href: '/charts', group: 'Pages', chip: 'Page', chord: 'c', keywords: 'graphs metrics' },
