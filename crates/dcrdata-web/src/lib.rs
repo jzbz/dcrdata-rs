@@ -145,6 +145,11 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
         )
         .route("/api/block/{idx}/tx", get(compat::dcrdata_block_tx))
         .route("/api/tx/{txid}", get(compat::dcrdata_tx))
+        .route("/api/supply", get(compat::dcrdata_supply))
+        .route(
+            "/api/supply/circulating",
+            get(compat::dcrdata_supply_circulating),
+        )
         .route("/api/exchangerate", get(compat::dcrdata_exchangerate))
         .route("/api/exchanges/codes", get(compat::dcrdata_exchange_codes))
         // BitPay Insight compatibility API (/insight/api/*)
@@ -4522,5 +4527,234 @@ assert.equal(brandEl.title, 'explorer.testnet.decredcommunity.org');
         assert!((sj["dcr_usd"].as_f64().unwrap() - 10.10).abs() < 1e-6);
 
         mock_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn compat_supply_endpoints_match_status_and_handle_query_params() {
+        use dcroxide_txscript::OP_RETURN;
+        use dcroxide_wire::{
+            BlockHeader, MsgBlock, MsgTx, NULL_BLOCK_HEIGHT, NULL_BLOCK_INDEX, OutPoint,
+            TX_TREE_REGULAR, TxIn, TxOut, TxSerializeType,
+        };
+
+        let dir = tempdir().unwrap();
+        let store =
+            Arc::new(ChainStore::open(dir.path(), DcrNetwork::Mainnet, 8 * 1024 * 1024).unwrap());
+        let (events_tx, _) = broadcast::channel(16);
+        let app = build_router(AppState {
+            store: Arc::clone(&store),
+            sync_status: Arc::new(ArcSwap::from_pointee(SyncStatus::default())),
+            mempool: Arc::new(Mempool::new()),
+            broadcaster: Arc::new(TxBroadcaster::new()),
+            crawler_snap: Arc::new(ArcSwap::from_pointee(NetworkSnapshot::default())),
+            price: None,
+            events_tx,
+            shutdown: tokio::sync::watch::channel(false).1,
+            network: DcrNetwork::Mainnet,
+        });
+
+        // Empty store returns 503 on both supply routes.
+        for uri in ["/api/supply", "/api/supply/circulating"] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+
+        // Index genesis + block 1 (1,680,000 DCR coinbase) + block 2 (approves block 1).
+        let genesis = DcrNetwork::Mainnet.params().genesis_block.clone();
+        let make_cb = |height: u32, subsidy: i64| MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: dcroxide_chainhash::Hash::ZERO,
+                    index: u32::MAX,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: subsidy,
+                block_height: NULL_BLOCK_HEIGHT,
+                block_index: NULL_BLOCK_INDEX,
+                signature_script: height.to_le_bytes().to_vec(),
+            }],
+            tx_out: vec![
+                TxOut {
+                    value: 0,
+                    version: 0,
+                    pk_script: vec![OP_RETURN],
+                },
+                TxOut {
+                    value: subsidy,
+                    version: 0,
+                    pk_script: vec![
+                        0x76, 0xa9, 0x14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+                        17, 18, 19, 20, 0x88, 0xac,
+                    ],
+                },
+            ],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let make_blk = |prev: &MsgBlock, height: u32, cb: MsgTx| MsgBlock {
+            header: BlockHeader {
+                version: 1,
+                prev_block: prev.block_hash(),
+                merkle_root: cb.tx_hash(),
+                stake_root: dcroxide_chainhash::Hash::ZERO,
+                vote_bits: 0x0001,
+                final_state: [0; 6],
+                voters: 0,
+                fresh_stake: 0,
+                revocations: 0,
+                pool_size: 0,
+                bits: 0x1b01_ffff,
+                sbits: 2_0000_0000,
+                height,
+                size: 200,
+                timestamp: 1_454_954_400 + height * 300,
+                nonce: height,
+                extra_data: [0; 32],
+                stake_version: 0,
+            },
+            transactions: vec![cb],
+            stransactions: Vec::new(),
+        };
+        let blk1 = make_blk(&genesis, 1, make_cb(1, 168_000_000_000_000));
+        let blk2 = make_blk(&blk1, 2, make_cb(2, 2_183_707_864));
+        store
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1), (2, &blk2)])
+            .unwrap();
+
+        // /api/supply returns exact approved supply (block 1's 1,680,000 DCR; block 2 awaits block 3)
+        // and Mainnet's exact ultimate supply.
+        let sup_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/supply")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sup_resp.status(), StatusCode::OK);
+        let sup_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(sup_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sup_json["block_height"].as_u64(), Some(2));
+        assert_eq!(
+            sup_json["block_hash"].as_str(),
+            Some(blk2.block_hash().to_string().as_str())
+        );
+        assert_eq!(sup_json["supply_mined"].as_u64(), Some(168_000_000_000_000));
+        assert_eq!(
+            sup_json["supply_ultimate"].as_u64(),
+            Some(2_099_999_998_394_320)
+        );
+
+        // /api/v1/status agrees identically on total_issued_atoms.
+        let st_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let st_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(st_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            st_json["total_issued_atoms"].as_u64(),
+            Some(168_000_000_000_000)
+        );
+
+        // /api/supply/circulating returns atoms by default and exact 8-decimal DCR with ?dcr=true.
+        for (uri, expected) in [
+            ("/api/supply/circulating", "168000000000000"),
+            ("/api/supply/circulating?dcr=false", "168000000000000"),
+            ("/api/supply/circulating?dcr=0", "168000000000000"),
+            ("/api/supply/circulating?dcr=true", "1680000.00000000"),
+            ("/api/supply/circulating?dcr=1", "1680000.00000000"),
+        ] {
+            let r = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{uri}");
+            assert_eq!(
+                r.headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("application/json")
+            );
+            let body = String::from_utf8(
+                axum::body::to_bytes(r.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert_eq!(body, expected, "{uri}");
+        }
+
+        // Invalid boolean returns 400 Bad Request.
+        let bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/supply/circulating?dcr=notabool")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        // /api/v1 index and /api HTML docs expose both supply routes.
+        let idx = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let idx_str = String::from_utf8(
+            axum::body::to_bytes(idx.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(idx_str.contains("/api/supply"));
+        assert!(idx_str.contains("/api/supply/circulating"));
+
+        let docs = app
+            .oneshot(Request::builder().uri("/api").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let docs_html = String::from_utf8(
+            axum::body::to_bytes(docs.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(docs_html.contains("supply/circulating"));
     }
 }

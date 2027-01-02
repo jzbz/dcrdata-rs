@@ -1393,6 +1393,85 @@ pub async fn insight_estimate_fee(Query(q): Query<EstimateFeeQuery>) -> axum::re
     Json(Value::Object(out)).into_response()
 }
 
+/// Optional query parameters for `GET /api/supply/circulating`.
+#[derive(Deserialize)]
+pub struct CirculatingSupplyQuery {
+    dcr: Option<String>,
+}
+
+/// Parses a Go `strconv.ParseBool` query value (`1/t/T/true/TRUE/True` and
+/// `0/f/F/false/FALSE/False`).
+fn parse_go_bool(raw: &str) -> Option<bool> {
+    match raw {
+        "1" | "t" | "T" | "true" | "TRUE" | "True" => Some(true),
+        "0" | "f" | "F" | "false" | "FALSE" | "False" => Some(false),
+        _ => None,
+    }
+}
+
+/// `GET /api/supply` — Go `decred/dcrdata` compatibility coin-supply JSON
+/// (`block_height`, `block_hash`, `supply_mined`, `supply_ultimate`).
+pub async fn dcrdata_supply(State(state): State<AppState>) -> axum::response::Response {
+    let store = state.store.clone();
+    let network = state.network;
+    let Ok(summary_res) = tokio::task::spawn_blocking(move || store.chain_summary()).await else {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+    };
+    let Ok(summary) = summary_res else {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "chain summary error");
+    };
+    let Some(height) = summary.indexed_height else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "no indexed blocks yet");
+    };
+    Json(json!({
+        "block_height": height,
+        "block_hash": Hash(summary.indexed_hash).to_string(),
+        "supply_mined": summary.total_issued_atoms,
+        "supply_ultimate": network.ultimate_subsidy_atoms(),
+    }))
+    .into_response()
+}
+
+/// `GET /api/supply/circulating` — Go `decred/dcrdata` compatibility circulating (mined)
+/// supply endpoint returning integer atoms by default, or exact 8-decimal DCR when
+/// `?dcr=true`.
+pub async fn dcrdata_supply_circulating(
+    State(state): State<AppState>,
+    Query(q): Query<CirculatingSupplyQuery>,
+) -> axum::response::Response {
+    let as_dcr = match q.dcr.as_deref() {
+        None | Some("") => false,
+        Some(raw) => match parse_go_bool(raw) {
+            Some(v) => v,
+            None => return json_error(StatusCode::BAD_REQUEST, "invalid dcr boolean parameter"),
+        },
+    };
+    let store = state.store.clone();
+    let Ok(summary_res) = tokio::task::spawn_blocking(move || store.chain_summary()).await else {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+    };
+    let Ok(summary) = summary_res else {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "chain summary error");
+    };
+    if summary.indexed_height.is_none() {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "no indexed blocks yet");
+    }
+    let atoms = summary.total_issued_atoms;
+    let body = if as_dcr {
+        format!("{}.{:08}", atoms / 100_000_000, atoms % 100_000_000)
+    } else {
+        atoms.to_string()
+    };
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        body,
+    )
+        .into_response()
+}
+
 /// Optional query parameters for `GET /api/exchangerate`.
 #[derive(Deserialize)]
 pub struct ExchangeRateQuery {

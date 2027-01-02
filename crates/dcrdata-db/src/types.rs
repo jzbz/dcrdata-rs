@@ -782,7 +782,7 @@ pub struct DailyStats {
     pub total_size_bytes: u64,
     /// Sum of transaction fees in atoms.
     pub total_fees_atoms: u64,
-    /// Sum of newly minted supply (PoW + PoS + TreasuryBase) in atoms.
+    /// Sum of consensus-approved newly minted supply (approved parent PoW + PoS + TreasuryBase) in atoms.
     pub issued_atoms: u64,
     /// Last block's compact PoW difficulty target (`bits`).
     pub last_bits: u32,
@@ -850,7 +850,8 @@ pub struct ChainSummary {
     pub indexed_height: Option<u32>,
     /// Hash of the highest indexed block.
     pub indexed_hash: [u8; 32],
-    /// Cumulative newly minted DCR supply across indexed blocks in atoms.
+    /// Cumulative consensus-approved newly minted DCR supply in atoms (excluding the tip
+    /// block's unapproved regular-tree PoW coinbase, matching `dcrd` `getcoinsupply`).
     pub total_issued_atoms: u64,
     /// Total indexed approved transactions (regular + stake).
     pub total_txs: u64,

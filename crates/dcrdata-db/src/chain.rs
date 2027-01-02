@@ -9,7 +9,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use dcroxide_chaincfg::Params;
 use dcroxide_chainhash::Hash;
+use dcroxide_standalone::SubsidyCache;
 use dcroxide_wire::{BlockHeader, MsgBlock, MsgTx};
 use redb::{
     Database, Durability, ReadOnlyDatabase, ReadableDatabase, ReadableTable, Table, TableDefinition,
@@ -193,9 +195,17 @@ fn preseed_sbss_output_for_txid(
 
 /// Schema version stored in `meta["schema_version"]`.
 const SCHEMA_VERSION: u32 = 1;
+/// Subsidy accounting version stored in `meta["subsidy_version"]`.
+///
+/// Version 2 extracts per-block subsidies from consensus `tx_in[0].value_in` inputs (excluding
+/// regular and stake-tree fees) and applies `dcrd`-exact delayed regular-tree approval to
+/// `ChainSummary.total_issued_atoms`, `chart_daily.issued_atoms`, and
+/// `mix_daily.end_total_issued_atoms`.
+const SUBSIDY_ACCOUNTING_VERSION: u32 = 2;
 const META_KEY_SCHEMA: &str = "schema_version";
 const META_KEY_NETWORK: &str = "network";
 const META_KEY_SUMMARY: &str = "chain_summary";
+const META_KEY_SUBSIDY_VERSION: &str = "subsidy_version";
 const META_KEY_MIXING_SUMMARY: &str = "mixing_summary";
 const META_KEY_MIXING_BACKFILLED: &str = "mixing_backfilled_height";
 
@@ -604,6 +614,10 @@ impl ChainStore {
                 meta.insert(
                     META_KEY_SUMMARY,
                     encode(&ChainSummary::default())?.as_slice(),
+                )?;
+                meta.insert(
+                    META_KEY_SUBSIDY_VERSION,
+                    encode(&SUBSIDY_ACCOUNTING_VERSION)?.as_slice(),
                 )?;
             }
         }
@@ -1045,9 +1059,6 @@ impl ChainStore {
                                 parent_daily.total_fees_atoms = parent_daily
                                     .total_fees_atoms
                                     .saturating_sub(reg_undo.total_fees_atoms);
-                                parent_daily.issued_atoms = parent_daily
-                                    .issued_atoms
-                                    .saturating_sub(reg_undo.issued_atoms);
                                 overlay
                                     .chart_daily
                                     .insert_any(parent_undo.day, parent_daily);
@@ -1055,9 +1066,6 @@ impl ChainStore {
                             summary.total_txs = summary
                                 .total_txs
                                 .saturating_sub(u64::from(reg_undo.tx_count));
-                            summary.total_issued_atoms = summary
-                                .total_issued_atoms
-                                .saturating_sub(reg_undo.issued_atoms);
 
                             overlay.undo_log.insert_any(parent_h, parent_undo);
                         }
@@ -1138,7 +1146,7 @@ impl ChainStore {
                         &mut overlay,
                     );
 
-                    let stake_res = connect_stake_tree(
+                    let mut stake_res = connect_stake_tree(
                         *height,
                         block,
                         stake_txids,
@@ -1174,8 +1182,25 @@ impl ChainStore {
                         regular_out_atoms.saturating_add(stake_res.total_out_atoms);
                     let total_fees_atoms =
                         regular_fees_atoms.saturating_add(stake_res.undo.total_fees_atoms);
-                    let total_block_issued =
-                        pow_subsidy_atoms.saturating_add(stake_res.undo.issued_atoms);
+                    // Match `dcrd` `calculateAddedSubsidy`: parent's regular-tree PoW coinbase is
+                    // credited to circulating supply only when this child block approves it
+                    // (`height > 1 && approves_parent`). Storing the total approved delta on
+                    // `stake_undo.issued_atoms` guarantees a later disapproval of this block's
+                    // own regular tree never wipes the undo delta for the parent PoW it approved.
+                    let approved_parent_pow = if *height > 1 && approves_parent {
+                        overlay
+                            .blocks
+                            .get(*height - 1, |h| {
+                                blocks_tbl.get(h)?.map(|v| decode(v.value())).transpose()
+                            })?
+                            .map_or(0, |m| m.pow_subsidy_atoms)
+                    } else {
+                        0
+                    };
+                    let total_block_issued = approved_parent_pow
+                        .saturating_add(stake_res.pos_subsidy_atoms)
+                        .saturating_add(stake_res.treasury_subsidy_atoms);
+                    stake_res.undo.issued_atoms = total_block_issued;
 
                     // 3. Stage `BlockMeta` and `height_by_hash`.
                     let block_meta = BlockMeta {
@@ -1677,7 +1702,7 @@ impl ChainStore {
                             restored_reg_mix_undo,
                             _,
                             restored_fees,
-                            restored_pow,
+                            _restored_pow,
                         ) = connect_regular_tree(
                             parent_h,
                             &parent_block,
@@ -1709,15 +1734,13 @@ impl ChainStore {
                             .saturating_add(u64::from(restored_reg_undo.tx_count));
                         parent_daily.total_fees_atoms =
                             parent_daily.total_fees_atoms.saturating_add(restored_fees);
-                        parent_daily.issued_atoms =
-                            parent_daily.issued_atoms.saturating_add(restored_pow);
                         overlay.chart_daily.insert_any(parent_day, parent_daily);
 
+                        // `parent_h` becomes the unapproved tip again; its PoW coinbase is only
+                        // credited to `total_issued_atoms` once a child block approves it.
                         summary.total_txs = summary
                             .total_txs
                             .saturating_add(u64::from(restored_reg_undo.tx_count));
-                        summary.total_issued_atoms =
-                            summary.total_issued_atoms.saturating_add(restored_pow);
 
                         let parent_undo_opt = overlay
                             .undo_log
@@ -3010,6 +3033,7 @@ impl ChainStore {
         let mut recent_undos: Vec<(u32, BlockMixUndo)> =
             Vec::with_capacity(MAX_UNDO_DEPTH as usize + 1);
         let mut running_issued_atoms = 0u64;
+        let mut prev_pow_subsidy_atoms = 0u64;
 
         let mut chunk_start = 0u32;
         while chunk_start <= tip_h {
@@ -3023,14 +3047,16 @@ impl ChainStore {
                 let height = h_guard.value();
                 let meta: BlockMeta = decode(meta_guard.value())?;
 
-                let block_issued = (if meta.regular_disapproved {
-                    0
+                let approved_parent_pow = if height > 1 && meta.approves_parent {
+                    prev_pow_subsidy_atoms
                 } else {
-                    meta.pow_subsidy_atoms
-                })
-                .saturating_add(meta.pos_subsidy_atoms)
-                .saturating_add(meta.treasury_subsidy_atoms);
+                    0
+                };
+                let block_issued = approved_parent_pow
+                    .saturating_add(meta.pos_subsidy_atoms)
+                    .saturating_add(meta.treasury_subsidy_atoms);
                 running_issued_atoms = running_issued_atoms.saturating_add(block_issued);
+                prev_pow_subsidy_atoms = meta.pow_subsidy_atoms;
 
                 let keep_undo = height.saturating_add(MAX_UNDO_DEPTH) > tip_h;
                 let mut stake_mix_undo = MixTreeUndo::default();
@@ -3280,6 +3306,357 @@ impl ChainStore {
             mixing_summary.anonymity_set_atoms / 100_000_000,
         );
         Ok(tip_h.saturating_add(1))
+    }
+
+    /// Returns the stored subsidy accounting version (`None` for pre-v2 databases).
+    pub fn subsidy_accounting_version(&self) -> Result<Option<u32>> {
+        let txn = self.db.begin_read()?;
+        let meta = txn.open_table(META)?;
+        meta.get(META_KEY_SUBSIDY_VERSION)?
+            .map(|v| decode(v.value()))
+            .transpose()
+    }
+
+    /// Repairs per-block subsidies (`BlockMeta`), cumulative supply (`ChainSummary.total_issued_atoms`),
+    /// daily issuance (`chart_daily.issued_atoms`), daily mixing supply denominators
+    /// (`mix_daily.end_total_issued_atoms`), and rolling `undo_log` issuance deltas in place for
+    /// databases indexed before subsidy accounting v2 without requiring a full re-sync.
+    ///
+    /// Returns the number of blocks scanned (`0` when already at v2 or empty).
+    pub fn backfill_subsidies(&self) -> Result<u32> {
+        const CHUNK: u32 = 10_000;
+
+        let tip_opt = {
+            let txn = self.db.begin_read()?;
+            let meta = txn.open_table(META)?;
+            let ver: Option<u32> = meta
+                .get(META_KEY_SUBSIDY_VERSION)?
+                .map(|v| decode(v.value()))
+                .transpose()?;
+            if ver == Some(SUBSIDY_ACCOUNTING_VERSION) {
+                return Ok(0);
+            }
+            let summary: ChainSummary = meta
+                .get(META_KEY_SUMMARY)?
+                .map(|v| decode(v.value()))
+                .transpose()?
+                .unwrap_or_default();
+            summary.indexed_height
+        };
+
+        let Some(tip_h) = tip_opt else {
+            let txn = self.db.begin_write()?;
+            {
+                let mut meta_tbl = txn.open_table(META)?;
+                meta_tbl.insert(
+                    META_KEY_SUBSIDY_VERSION,
+                    encode(&SUBSIDY_ACCOUNTING_VERSION)?.as_slice(),
+                )?;
+            }
+            txn.commit()?;
+            return Ok(0);
+        };
+
+        let started = std::time::Instant::now();
+        let mut subsidy_cache = SubsidyCache::new(self.network.params());
+
+        // On Mainnet/Testnet3, verify consensus `SubsidyCache` against raw block blobs at key
+        // activation boundaries and tip; if all probes match, repair 1M+ blocks in seconds
+        // without decompressing the entire block segment store. Otherwise (Simnet/Regnet or
+        // synthetic test chains), decode each block blob directly.
+        let use_consensus_fast_path =
+            if matches!(self.network, DcrNetwork::Mainnet | DcrNetwork::Testnet3) && tip_h >= 1 {
+                let mut probes = vec![
+                    1, 4_096, 552_448, 560_208, 657_280, 794_368, 877_728, 1_170_048, tip_h,
+                ];
+                probes.retain(|&h| h >= 1 && h <= tip_h);
+                probes.sort_unstable();
+                probes.dedup();
+                let rtxn = self.db.begin_read()?;
+                let blocks_tbl = rtxn.open_table(BLOCKS_BY_HEIGHT)?;
+                let mut all_match = true;
+                for h in probes {
+                    let Some(raw) = blocks_tbl.get(h)? else {
+                        all_match = false;
+                        break;
+                    };
+                    let meta: BlockMeta = decode(raw.value())?;
+                    let block = self.blobs.read_block(meta.blob)?;
+                    let actual = extract_block_subsidies_from_msg(
+                        h,
+                        &block,
+                        self.network.is_treasury_active(h),
+                    );
+                    let expected =
+                        consensus_block_subsidies(self.network, &mut subsidy_cache, h, meta.voters);
+                    if actual != expected {
+                        all_match = false;
+                        break;
+                    }
+                }
+                all_match
+            } else {
+                false
+            };
+
+        tracing::info!(
+            "repairing subsidy accounting across blocks 0..={tip_h} (mode={})...",
+            if use_consensus_fast_path {
+                "consensus_cache"
+            } else {
+                "block_blobs"
+            }
+        );
+
+        let mut prev_pow_subsidy_atoms = 0u64;
+        let mut running_issued_atoms = 0u64;
+        let mut day_issued: BTreeMap<u32, u64> = BTreeMap::new();
+        let mut day_end_issued: BTreeMap<u32, u64> = BTreeMap::new();
+        let mut recent_approved_issued: HashMap<u32, u64> = HashMap::new();
+        let mut updated_blocks = 0u64;
+
+        let txn = self.db.begin_write()?;
+        let old_issued = {
+            let mut meta_tbl = txn.open_table(META)?;
+            let mut blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
+            let mut chart_daily_tbl = txn.open_table(CHART_DAILY)?;
+            let mut mix_daily_tbl = txn.open_table(MIX_DAILY)?;
+            let mut undo_tbl = txn.open_table(UNDO_LOG)?;
+
+            let mut scratch = Vec::with_capacity(512);
+            let mut chunk_start = 0u32;
+            while chunk_start <= tip_h {
+                let chunk_end = chunk_start.saturating_add(CHUNK - 1).min(tip_h);
+                let mut chunk_rows: Vec<(u32, BlockMeta)> =
+                    Vec::with_capacity((chunk_end - chunk_start + 1) as usize);
+                for item in blocks_tbl.range(chunk_start..=chunk_end)? {
+                    let (h_guard, meta_guard) = item?;
+                    chunk_rows.push((h_guard.value(), decode(meta_guard.value())?));
+                }
+
+                for (height, mut meta) in chunk_rows {
+                    let (pow, pos, treasury) = if height == 0 {
+                        (0, 0, 0)
+                    } else if use_consensus_fast_path {
+                        consensus_block_subsidies(
+                            self.network,
+                            &mut subsidy_cache,
+                            height,
+                            meta.voters,
+                        )
+                    } else {
+                        let block = self.blobs.read_block(meta.blob)?;
+                        extract_block_subsidies_from_msg(
+                            height,
+                            &block,
+                            self.network.is_treasury_active(height),
+                        )
+                    };
+
+                    if meta.pow_subsidy_atoms != pow
+                        || meta.pos_subsidy_atoms != pos
+                        || meta.treasury_subsidy_atoms != treasury
+                    {
+                        meta.pow_subsidy_atoms = pow;
+                        meta.pos_subsidy_atoms = pos;
+                        meta.treasury_subsidy_atoms = treasury;
+                        blocks_tbl.insert(height, encode_into(&meta, &mut scratch)?)?;
+                        updated_blocks = updated_blocks.saturating_add(1);
+                    }
+
+                    let approved_parent_pow = if height > 1 && meta.approves_parent {
+                        prev_pow_subsidy_atoms
+                    } else {
+                        0
+                    };
+                    let block_issued = approved_parent_pow
+                        .saturating_add(pos)
+                        .saturating_add(treasury);
+                    running_issued_atoms = running_issued_atoms.saturating_add(block_issued);
+                    prev_pow_subsidy_atoms = pow;
+
+                    let day = meta.time / 86_400;
+                    let entry = day_issued.entry(day).or_insert(0);
+                    *entry = entry.saturating_add(block_issued);
+                    day_end_issued.insert(day, running_issued_atoms);
+
+                    if height.saturating_add(MAX_UNDO_DEPTH) > tip_h {
+                        recent_approved_issued.insert(height, block_issued);
+                    }
+                }
+
+                if chunk_end == tip_h {
+                    break;
+                }
+                chunk_start = chunk_end.saturating_add(1);
+            }
+
+            // Reconcile `chart_daily.issued_atoms`.
+            let chart_rows: Vec<(u32, DailyStats)> = {
+                let mut rows = Vec::new();
+                for item in chart_daily_tbl.iter()? {
+                    let (d_guard, v_guard) = item?;
+                    rows.push((d_guard.value(), decode(v_guard.value())?));
+                }
+                rows
+            };
+            for (day, mut daily) in chart_rows {
+                let exact_issued = day_issued.get(&day).copied().unwrap_or(0);
+                if daily.issued_atoms != exact_issued {
+                    daily.issued_atoms = exact_issued;
+                    chart_daily_tbl.insert(day, encode_into(&daily, &mut scratch)?)?;
+                }
+            }
+
+            // Reconcile `mix_daily.end_total_issued_atoms` (when mixing tables are populated).
+            let mix_rows: Vec<(u32, DailyMixStats)> = {
+                let mut rows = Vec::new();
+                for item in mix_daily_tbl.iter()? {
+                    let (d_guard, v_guard) = item?;
+                    rows.push((d_guard.value(), decode(v_guard.value())?));
+                }
+                rows
+            };
+            for (day, mut md) in mix_rows {
+                if let Some(&end_issued) = day_end_issued.get(&day)
+                    && md.end_total_issued_atoms != end_issued
+                {
+                    md.end_total_issued_atoms = end_issued;
+                    mix_daily_tbl.insert(day, encode_into(&md, &mut scratch)?)?;
+                }
+            }
+
+            // Reconcile rolling `undo_log` entries so post-repair rollbacks stay exact.
+            let undo_rows: Vec<(u32, BlockUndo)> = {
+                let mut rows = Vec::new();
+                for item in undo_tbl.iter()? {
+                    let (h_guard, v_guard) = item?;
+                    rows.push((h_guard.value(), decode(v_guard.value())?));
+                }
+                rows
+            };
+            for (h, mut undo) in undo_rows {
+                if let Some(&approved_issued) = recent_approved_issued.get(&h)
+                    && (undo.regular_undo.issued_atoms != 0
+                        || undo.stake_undo.issued_atoms != approved_issued)
+                {
+                    undo.regular_undo.issued_atoms = 0;
+                    undo.stake_undo.issued_atoms = approved_issued;
+                    undo_tbl.insert(h, encode_into(&undo, &mut scratch)?)?;
+                }
+            }
+
+            let mut summary: ChainSummary = meta_tbl
+                .get(META_KEY_SUMMARY)?
+                .map(|v| decode(v.value()))
+                .transpose()?
+                .unwrap_or_default();
+            let old_issued = summary.total_issued_atoms;
+            summary.total_issued_atoms = running_issued_atoms;
+            meta_tbl.insert(META_KEY_SUMMARY, encode_into(&summary, &mut scratch)?)?;
+            meta_tbl.insert(
+                META_KEY_SUBSIDY_VERSION,
+                encode(&SUBSIDY_ACCOUNTING_VERSION)?.as_slice(),
+            )?;
+            old_issued
+        };
+        self.sync_blobs_if_dirty()?;
+        txn.commit()?;
+        self.bump_write_gen();
+
+        tracing::info!(
+            "subsidy accounting repair complete in {:.1}s across {} blocks ({updated_blocks} block records updated; total_issued_atoms: {old_issued} -> {running_issued_atoms})",
+            started.elapsed().as_secs_f64(),
+            tip_h.saturating_add(1),
+        );
+        Ok(tip_h.saturating_add(1))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_corrupt_subsidies_to_legacy(&self, stake_fee_inflation: u64) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut meta_tbl = txn.open_table(META)?;
+            let mut blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
+            let mut chart_daily_tbl = txn.open_table(CHART_DAILY)?;
+            let mut mix_daily_tbl = txn.open_table(MIX_DAILY)?;
+            let mut undo_tbl = txn.open_table(UNDO_LOG)?;
+
+            meta_tbl.remove(META_KEY_SUBSIDY_VERSION)?;
+            let mut scratch = Vec::with_capacity(512);
+
+            let blocks: Vec<(u32, BlockMeta)> = {
+                let mut rows = Vec::new();
+                for item in blocks_tbl.iter()? {
+                    let (h, v) = item?;
+                    rows.push((h.value(), decode(v.value())?));
+                }
+                rows
+            };
+            for (h, mut m) in blocks {
+                if h > 0 {
+                    m.pow_subsidy_atoms = m.pow_subsidy_atoms.saturating_add(stake_fee_inflation);
+                    blocks_tbl.insert(h, encode_into(&m, &mut scratch)?)?;
+                }
+            }
+
+            let days: Vec<(u32, DailyStats)> = {
+                let mut rows = Vec::new();
+                for item in chart_daily_tbl.iter()? {
+                    let (d, v) = item?;
+                    rows.push((d.value(), decode(v.value())?));
+                }
+                rows
+            };
+            for (d, mut daily) in days {
+                daily.issued_atoms = daily.issued_atoms.saturating_add(stake_fee_inflation);
+                chart_daily_tbl.insert(d, encode_into(&daily, &mut scratch)?)?;
+            }
+
+            let mix_days: Vec<(u32, DailyMixStats)> = {
+                let mut rows = Vec::new();
+                for item in mix_daily_tbl.iter()? {
+                    let (d, v) = item?;
+                    rows.push((d.value(), decode(v.value())?));
+                }
+                rows
+            };
+            for (d, mut md) in mix_days {
+                md.end_total_issued_atoms = md
+                    .end_total_issued_atoms
+                    .saturating_add(stake_fee_inflation);
+                mix_daily_tbl.insert(d, encode_into(&md, &mut scratch)?)?;
+            }
+
+            let undos: Vec<(u32, BlockUndo)> = {
+                let mut rows = Vec::new();
+                for item in undo_tbl.iter()? {
+                    let (h, v) = item?;
+                    rows.push((h.value(), decode(v.value())?));
+                }
+                rows
+            };
+            for (h, mut undo) in undos {
+                if h > 0 {
+                    undo.regular_undo.issued_atoms = stake_fee_inflation;
+                    undo.stake_undo.issued_atoms = 0;
+                    undo_tbl.insert(h, encode_into(&undo, &mut scratch)?)?;
+                }
+            }
+
+            let mut summary: ChainSummary = meta_tbl
+                .get(META_KEY_SUMMARY)?
+                .map(|v| decode(v.value()))
+                .transpose()?
+                .unwrap_or_default();
+            summary.total_issued_atoms = summary
+                .total_issued_atoms
+                .saturating_add(stake_fee_inflation);
+            meta_tbl.insert(META_KEY_SUMMARY, encode_into(&summary, &mut scratch)?)?;
+        }
+        txn.commit()?;
+        self.bump_write_gen();
+        Ok(())
     }
 
     #[cfg(test)]
@@ -4094,6 +4471,125 @@ impl BatchOverlay {
     }
 }
 
+// ── Consensus subsidy extraction helpers ─────────────────────────────────────
+
+/// Extracts the coinbase subsidy (excluding regular & stake fees) from `block.transactions[0]`.
+///
+/// Under Decred consensus (`dcrd` `BadCoinbaseAmountIn`), `tx_in[0].value_in` commits to the
+/// exact block subsidy without fees for all blocks `height > 0` (Block 1 premine, pre-treasury
+/// PoW + legacy org tax, or post-treasury PoW). Falls back to `coinbase_out - regular_fees`
+/// only for synthetic blocks that leave `value_in` unset (`< 0`).
+fn extract_coinbase_subsidy(
+    height: u32,
+    block: &MsgBlock,
+    coinbase_out_atoms: u64,
+    regular_fees_atoms: u64,
+) -> u64 {
+    if height == 0 {
+        return 0;
+    }
+    block
+        .transactions
+        .first()
+        .and_then(|cb| cb.tx_in.first())
+        .and_then(|inp| u64::try_from(inp.value_in).ok())
+        .filter(|&v| v <= MAX_ATOMS)
+        .unwrap_or(coinbase_out_atoms.saturating_sub(regular_fees_atoms))
+}
+
+/// Extracts the `TreasuryBase` subsidy from `tx_in[0].value_in` (consensus-identical to
+/// `tx_out[0].value`), falling back to `tx_out[0].value` if `value_in` is unset.
+fn extract_treasury_base_subsidy(tx: &MsgTx) -> u64 {
+    tx.tx_in
+        .first()
+        .and_then(|inp| u64::try_from(inp.value_in).ok())
+        .filter(|&v| v <= MAX_ATOMS)
+        .unwrap_or_else(|| tx.tx_out.first().map_or(0, |o| o.value.max(0) as u64))
+}
+
+/// Extracts the `SSGen` vote subsidy from `tx_in[0].value_in` (matching `dcrd`
+/// `calculateAddedSubsidy`), falling back to `tx_out_atoms - tx_in_atoms` if unset.
+fn extract_vote_subsidy(tx: &MsgTx, tx_out_atoms: u64, tx_in_atoms: u64) -> u64 {
+    tx.tx_in
+        .first()
+        .and_then(|inp| u64::try_from(inp.value_in).ok())
+        .filter(|&v| v <= MAX_ATOMS)
+        .unwrap_or(tx_out_atoms.saturating_sub(tx_in_atoms))
+}
+
+/// Extracts `(pow_subsidy_atoms, pos_subsidy_atoms, treasury_subsidy_atoms)` directly from a
+/// decoded block's consensus `tx_in[0].value_in` fields.
+fn extract_block_subsidies_from_msg(
+    height: u32,
+    block: &MsgBlock,
+    treasury_active: bool,
+) -> (u64, u64, u64) {
+    if height == 0 {
+        return (0, 0, 0);
+    }
+    let pow = block
+        .transactions
+        .first()
+        .and_then(|cb| cb.tx_in.first())
+        .and_then(|inp| u64::try_from(inp.value_in).ok())
+        .filter(|&v| v <= MAX_ATOMS)
+        .unwrap_or(0);
+    let mut pos = 0u64;
+    let mut treasury = 0u64;
+    for (idx, stx) in block.stransactions.iter().enumerate() {
+        match classify_tx(stx, 1, idx as u32, treasury_active) {
+            TxKind::TreasuryBase => {
+                treasury = treasury.saturating_add(extract_treasury_base_subsidy(stx));
+            }
+            TxKind::Vote => {
+                let reward = stx
+                    .tx_in
+                    .first()
+                    .and_then(|inp| u64::try_from(inp.value_in).ok())
+                    .filter(|&v| v <= MAX_ATOMS)
+                    .unwrap_or(0);
+                pos = pos.saturating_add(reward);
+            }
+            _ => {}
+        }
+    }
+    (pow, pos, treasury)
+}
+
+/// Computes exact consensus `(pow_subsidy_atoms, pos_subsidy_atoms, treasury_subsidy_atoms)`
+/// for a consensus-valid block at `(height, voters)` using `dcroxide_standalone::SubsidyCache`.
+fn consensus_block_subsidies(
+    network: DcrNetwork,
+    cache: &mut SubsidyCache<&Params>,
+    height: u32,
+    voters: u16,
+) -> (u64, u64, u64) {
+    if height == 0 {
+        return (0, 0, 0);
+    }
+    if height == 1 {
+        return (
+            u64::try_from(network.params().block_one_subsidy()).unwrap_or(0),
+            0,
+            0,
+        );
+    }
+    let h = i64::from(height);
+    let sv = network.subsidy_split_variant(height);
+    let tr_active = network.is_treasury_active(height);
+    let work = u64::try_from(cache.calc_work_subsidy_v3(h, voters, sv)).unwrap_or(0);
+    let tax = u64::try_from(cache.calc_treasury_subsidy(h, voters, tr_active)).unwrap_or(0);
+    let pow = if tr_active {
+        work
+    } else {
+        work.saturating_add(tax)
+    };
+    let treasury = if tr_active { tax } else { 0 };
+    let vote_sub = u64::try_from(cache.calc_stake_vote_subsidy_v3(h - 1, sv)).unwrap_or(0);
+    let pos = vote_sub.saturating_mul(u64::from(voters));
+    (pow, pos, treasury)
+}
+
 // ── Per-tree connect / disconnect helpers ────────────────────────────────────
 
 struct StakeConnectResult {
@@ -4392,16 +4888,16 @@ fn connect_regular_tree(
     }
 
     let undo_addr_deltas = record_addr_deltas(addr_deltas, overlay);
-    let pow_subsidy_atoms = if height == 0 {
-        0
-    } else {
-        coinbase_out_atoms.saturating_sub(regular_fees_atoms)
-    };
+    let pow_subsidy_atoms =
+        extract_coinbase_subsidy(height, block, coinbase_out_atoms, regular_fees_atoms);
 
+    // Regular coinbase subsidy is credited to circulating supply (`total_issued_atoms` /
+    // `chart_daily.issued_atoms`) only when the child block approves this regular tree, so
+    // `regular_undo.issued_atoms` stays 0 (the approved delta lives on the child's `stake_undo`).
     let undo = TreeUndo {
         tx_count: block.transactions.len() as u32,
         total_fees_atoms: regular_fees_atoms,
-        issued_atoms: pow_subsidy_atoms,
+        issued_atoms: 0,
         created_txids,
         created_utxos,
         spent_utxos,
@@ -4464,7 +4960,7 @@ fn connect_stake_tree(
             TxKind::TreasuryBase => {
                 // TreasuryBase has no spendable inputs or UTXO outputs: tx_out[0] credits
                 // the decentralized Treasury account directly (never a dummy P2PKH address!).
-                let amount = tx.tx_out.first().map_or(0, |o| o.value.max(0) as u64);
+                let amount = extract_treasury_base_subsidy(tx);
                 treasury_subsidy_atoms = treasury_subsidy_atoms.saturating_add(amount);
                 tbase_count = tbase_count.saturating_add(1);
                 let tx_loc = TxLoc {
@@ -4692,7 +5188,7 @@ fn connect_stake_tree(
         }
         let (final_in_atoms, fee_atoms) = match tx_kind {
             TxKind::Vote => {
-                let reward = tx_out_atoms.saturating_sub(tx_in_atoms);
+                let reward = extract_vote_subsidy(tx, tx_out_atoms, tx_in_atoms);
                 pos_subsidy_atoms = pos_subsidy_atoms.saturating_add(reward);
                 let vote_ver = dcroxide_stake::ssgen_version(tx);
                 let vote_bits = dcroxide_stake::ssgen_vote_bits(tx);
@@ -6197,5 +6693,52 @@ mod sbss_tests {
         // Once clean, another durable commit must not perform redundant blob fsyncs.
         store.flush_durable().unwrap();
         assert_eq!(store.blob_sync_count(), 1);
+    }
+
+    #[test]
+    fn consensus_block_subsidies_match_mainnet_activation_boundaries() {
+        let mut cache = SubsidyCache::new(DcrNetwork::Mainnet.params());
+        assert_eq!(
+            consensus_block_subsidies(DcrNetwork::Mainnet, &mut cache, 0, 0),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            consensus_block_subsidies(DcrNetwork::Mainnet, &mut cache, 1, 0),
+            (168_000_000_000_000, 0, 0)
+        );
+        // Pre-stake-validation block 4095 (60% PoW + 10% legacy dev tax in coinbase, 0 votes).
+        assert_eq!(
+            consensus_block_subsidies(DcrNetwork::Mainnet, &mut cache, 4_095, 0),
+            (2_183_707_864, 0, 0)
+        );
+        // First voting block 4096 (5 votes, original 60/30/10 split, pre-treasury).
+        assert_eq!(
+            consensus_block_subsidies(DcrNetwork::Mainnet, &mut cache, 4_096, 5),
+            (2_183_707_864, 935_874_795, 0)
+        );
+        // DCP-0006 decentralized treasury activation at 552,448 (10% moves to TreasuryBase).
+        assert_eq!(
+            consensus_block_subsidies(DcrNetwork::Mainnet, &mut cache, 552_447, 5),
+            (900_725_091, 386_025_035, 0)
+        );
+        assert_eq!(
+            consensus_block_subsidies(DcrNetwork::Mainnet, &mut cache, 552_448, 5),
+            (772_050_078, 386_025_035, 128_675_013)
+        );
+        // DCP-0010 subsidy split change at 657,280 (10/80/10).
+        assert_eq!(
+            consensus_block_subsidies(DcrNetwork::Mainnet, &mut cache, 657_280, 5),
+            (108_650_283, 869_202_265, 108_650_283)
+        );
+        // DCP-0012 subsidy split change at 794,368 (1/89/10).
+        assert_eq!(
+            consensus_block_subsidies(DcrNetwork::Mainnet, &mut cache, 794_368, 5),
+            (8_642_497, 769_182_275, 86_424_974)
+        );
+        // Recent mainnet block 1,146,525 (1/89/10).
+        assert_eq!(
+            consensus_block_subsidies(DcrNetwork::Mainnet, &mut cache, 1_146_525, 5),
+            (4_901_408, 436_225_390, 49_014_089)
+        );
     }
 }

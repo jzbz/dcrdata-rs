@@ -12,7 +12,7 @@ use dcroxide_chaincfg::{
     VOTE_ID_MAX_TREASURY_SPEND, VOTE_ID_REVERT_TREASURY_POLICY, VOTE_ID_SDIFF_ALGORITHM,
     VOTE_ID_TREASURY, mainnet_params, regnet_params, simnet_params, testnet3_params,
 };
-use dcroxide_standalone::SubsidySplitVariant;
+use dcroxide_standalone::{SubsidyCache, SubsidyParams, SubsidySplitVariant};
 use dcroxide_wire::CurrencyNet;
 use serde::{Deserialize, Serialize};
 
@@ -191,6 +191,109 @@ impl DcrNetwork {
             Self::Simnet | Self::Regnet => None,
         }
     }
+
+    /// Returns the theoretical maximum (ultimate) coin supply in atoms for this network,
+    /// matching Go `decred/dcrdata`'s `txhelpers.UltimateSubsidy` (e.g.
+    /// `2,099,999,998,394,320` atoms on Mainnet with DCP-0010 at `657,280` and DCP-0012
+    /// at `794,368`).
+    pub fn ultimate_subsidy_atoms(self) -> u64 {
+        match self {
+            Self::Mainnet => {
+                static VAL: OnceLock<u64> = OnceLock::new();
+                *VAL.get_or_init(|| calc_ultimate_subsidy(Self::Mainnet))
+            }
+            Self::Testnet3 => {
+                static VAL: OnceLock<u64> = OnceLock::new();
+                *VAL.get_or_init(|| calc_ultimate_subsidy(Self::Testnet3))
+            }
+            Self::Simnet => {
+                static VAL: OnceLock<u64> = OnceLock::new();
+                *VAL.get_or_init(|| calc_ultimate_subsidy(Self::Simnet))
+            }
+            Self::Regnet => {
+                static VAL: OnceLock<u64> = OnceLock::new();
+                *VAL.get_or_init(|| calc_ultimate_subsidy(Self::Regnet))
+            }
+        }
+    }
+}
+
+fn calc_ultimate_subsidy(net: DcrNetwork) -> u64 {
+    let params = net.params();
+    let votes_per_block = params.votes_per_block();
+    let stake_validation_height = params.stake_validation_begin_height();
+    let reduction_interval = params.subsidy_reduction_interval_blocks();
+
+    let (dcp0010_height, dcp0012_height) = match net {
+        DcrNetwork::Mainnet => (657_280_i64, 794_368_i64),
+        DcrNetwork::Testnet3 => (877_728_i64, 1_170_048_i64),
+        DcrNetwork::Simnet => (1_i64, 1_i64),
+        DcrNetwork::Regnet => (i64::MAX, i64::MAX),
+    };
+
+    let mut cache = SubsidyCache::new(params);
+    let mut subsidy_sum = |height: i64, with_votes: bool, ssv: SubsidySplitVariant| -> i64 {
+        let work = cache.calc_work_subsidy_v3(height, votes_per_block, ssv);
+        let vote = if with_votes {
+            cache
+                .calc_stake_vote_subsidy_v3(height, ssv)
+                .saturating_mul(i64::from(votes_per_block))
+        } else {
+            0
+        };
+        // With voters set to max (`votes_per_block`), `is_treasury_enabled` does not alter
+        // the treasury subsidy amount.
+        let treasury = cache.calc_treasury_subsidy(height, votes_per_block, false);
+        work.saturating_add(vote).saturating_add(treasury)
+    };
+
+    let mut total: i64 = params.block_one_subsidy();
+    let mut interval_idx: i64 = 0;
+    loop {
+        let start = if interval_idx == 0 {
+            2
+        } else {
+            interval_idx.saturating_mul(reduction_interval)
+        };
+        let end = (interval_idx + 1).saturating_mul(reduction_interval);
+
+        // Split `[start, end)` at any activation boundary strictly inside the interval so
+        // partial intervals (including networks where `stake_validation_height` exceeds
+        // `reduction_interval`, like Simnet/Regnet) are summed exactly.
+        let mut cuts = [start, end, 0, 0, 0];
+        let mut n = 2usize;
+        for b in [stake_validation_height, dcp0010_height, dcp0012_height] {
+            if b > start && b < end && !cuts[..n].contains(&b) {
+                cuts[n] = b;
+                n += 1;
+            }
+        }
+        cuts[..n].sort_unstable();
+
+        let mut interval_added = 0i64;
+        for win in cuts[..n].windows(2) {
+            let seg_start = win[0];
+            let seg_len = win[1] - seg_start;
+            let with_votes = seg_start >= stake_validation_height;
+            let ssv = if seg_start >= dcp0012_height {
+                SubsidySplitVariant::Dcp0012
+            } else if seg_start >= dcp0010_height {
+                SubsidySplitVariant::Dcp0010
+            } else {
+                SubsidySplitVariant::Original
+            };
+            let per_block = subsidy_sum(seg_start, with_votes, ssv);
+            interval_added = interval_added.saturating_add(per_block.saturating_mul(seg_len));
+        }
+
+        if interval_added <= 0 && start >= stake_validation_height {
+            break;
+        }
+        total = total.saturating_add(interval_added);
+        interval_idx += 1;
+    }
+
+    u64::try_from(total).unwrap_or(0)
 }
 
 impl fmt::Display for DcrNetwork {
@@ -236,5 +339,23 @@ mod tests {
             DcrNetwork::Simnet.subsidy_split_variant(1),
             SubsidySplitVariant::Dcp0012
         );
+    }
+
+    #[test]
+    fn ultimate_subsidy_matches_mainnet_consensus_and_all_networks() {
+        // Exact value reported by Go `decred/dcrdata` (`txhelpers.UltimateSubsidy`) on Mainnet
+        // with DCP-0010 at 657,280 and DCP-0012 at 794,368.
+        assert_eq!(
+            DcrNetwork::Mainnet.ultimate_subsidy_atoms(),
+            2_099_999_998_394_320
+        );
+        for net in [DcrNetwork::Testnet3, DcrNetwork::Simnet, DcrNetwork::Regnet] {
+            let u = net.ultimate_subsidy_atoms();
+            assert!(u > 0, "{net} ultimate subsidy must be positive");
+            assert!(
+                u <= 21_000_000 * 100_000_000,
+                "{net} ultimate subsidy {u} must not exceed 21M DCR"
+            );
+        }
     }
 }

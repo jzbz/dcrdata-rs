@@ -113,6 +113,8 @@ pub async fn api_index(State(state): State<AppState>) -> Response {
             { "method": "GET",  "path": "/api/block/hash/{hash}/verbose", "description": "Go dcrdata compat: verbose block JSON with tx/stx lists" },
             { "method": "GET",  "path": "/api/block/hash/{hash}/tx",    "description": "Go dcrdata compat: block regular and stake txids" },
             { "method": "GET",  "path": "/api/tx/{txid}",               "query": "spends=<bool>", "description": "Go dcrdata compat: decoded transaction JSON with output script versions" },
+            { "method": "GET",  "path": "/api/supply",                  "description": "Go dcrdata compat: current mined and ultimate DCR coin supply in atoms" },
+            { "method": "GET",  "path": "/api/supply/circulating",      "query": "dcr=<bool>", "description": "Go dcrdata compat: circulating (mined) DCR supply in atoms or decimal DCR" },
             { "method": "GET",  "path": "/api/exchangerate",            "query": "code=<fiat>", "description": "Go dcrdata compat: DCR/BTC fiat exchange rates and per-exchange quotes" },
             { "method": "GET",  "path": "/api/exchanges/codes",         "description": "Go dcrdata compat: supported fiat currency codes for /api/exchangerate" },
             { "method": "GET",  "path": "/insight/api/addr/{addr}",     "description": "Insight compat: address balance and transaction count summary" },

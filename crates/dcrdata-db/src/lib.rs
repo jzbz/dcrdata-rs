@@ -504,6 +504,7 @@ mod tests {
 
         // Block 1: Coinbase (80 DCR to Alice + 20 DCR to Bob = 100 DCR) + TreasuryBase (10 DCR).
         let mut cb1 = make_coinbase(1, p2pkh_script(alice_h), 80_0000_0000);
+        cb1.tx_in[0].value_in = 100_0000_0000;
         cb1.tx_out.push(TxOut {
             value: 20_0000_0000,
             version: 0,
@@ -556,7 +557,8 @@ mod tests {
             lock_time: 0,
             expiry: 0,
         };
-        let cb2 = make_coinbase(2, p2pkh_script(alice_h), 10_0100_0000);
+        let mut cb2 = make_coinbase(2, p2pkh_script(alice_h), 10_0100_0000);
+        cb2.tx_in[0].value_in = 10_0000_0000;
         let blk2 = make_block(
             &blk1,
             2,
@@ -600,8 +602,10 @@ mod tests {
         assert_eq!(summary.indexed_height, Some(3));
         assert_eq!(summary.total_tickets, 1);
         assert_eq!(summary.total_votes, 1);
-        // Supply: blk1 (100 + 10) + blk2 (10 + 5) + blk3 (10 + 5 + 1.5) = 141.5 DCR
-        assert_eq!(summary.total_issued_atoms, 141_5000_0000);
+        // Consensus-approved supply (matching dcrd getcoinsupply):
+        // blk1 (100 approved by blk2 + 10 tbase) + blk2 (10 approved by blk3 + 5 tbase)
+        // + blk3 (5 tbase + 1.5 vote; blk3's 10 PoW pending blk4 approval) = 131.5 DCR.
+        assert_eq!(summary.total_issued_atoms, 131_5000_0000);
         // Treasury: +10 +5 +2 +5 - 4.01 = 17.99 DCR
         assert_eq!(summary.treasury_balance_atoms, 17_9900_0000);
         assert_eq!(summary.treasury_tbase_count, 3);
@@ -630,7 +634,8 @@ mod tests {
         // Roll back to block 1 and verify exact pre-block-2 state.
         let rolled = store.rollback_to_height(1).unwrap();
         assert_eq!(rolled.indexed_height, Some(1));
-        assert_eq!(rolled.total_issued_atoms, 110_0000_0000);
+        // At height 1, blk1's 10 DCR TreasuryBase is issued; its 100 DCR PoW awaits blk2 approval.
+        assert_eq!(rolled.total_issued_atoms, 10_0000_0000);
         assert_eq!(rolled.treasury_balance_atoms, 10_0000_0000);
         assert_eq!(rolled.total_tickets, 0);
         assert_eq!(rolled.total_votes, 0);
@@ -693,7 +698,8 @@ mod tests {
             expiry: 0,
         };
         let pay_txid = pay_tx.tx_hash();
-        let cb2 = make_coinbase(2, p2pkh_script(alice_h), 10_0100_0000);
+        let mut cb2 = make_coinbase(2, p2pkh_script(alice_h), 10_0100_0000);
+        cb2.tx_in[0].value_in = 10_0000_0000;
         let tbase2 = make_treasury_base(2, 5_0000_0000);
         let blk2 = make_block(
             &blk1,
@@ -748,8 +754,9 @@ mod tests {
                 .balance_atoms,
             60_0000_0000
         );
-        // Total supply: blk1 (50) + blk2 stake (5) + blk3 (10) = 65 DCR.
-        assert_eq!(sum3.total_issued_atoms, 65_0000_0000);
+        // Consensus-approved supply: blk1 PoW (50, approved by blk2) + blk2 stake (5) = 55 DCR
+        // (blk2 PoW was disapproved; blk3 PoW awaits blk4 approval).
+        assert_eq!(sum3.total_issued_atoms, 55_0000_0000);
         assert_eq!(sum3.treasury_balance_atoms, 5_0000_0000);
 
         // Roll back block 3 -> Block 2's regular tree MUST be restored!
@@ -775,8 +782,9 @@ mod tests {
             20_0000_0000
         );
         assert!(store.get_utxo(&cb1_txid, 1).unwrap().is_none());
-        // Total supply back to blk1 (50) + blk2 (10 + 5) = 65 DCR.
-        assert_eq!(sum2.total_issued_atoms, 65_0000_0000);
+        // Consensus-approved supply back to blk1 PoW (50) + blk2 stake (5) = 55 DCR
+        // (blk2 PoW is restored on the tip block and awaits approval by a child block).
+        assert_eq!(sum2.total_issued_atoms, 55_0000_0000);
         // Alice back to 29.99 (change) + 10.01 (cb2) = 40.00 DCR.
         assert_eq!(
             store
@@ -1510,6 +1518,7 @@ mod tests {
 
         // Block 1 (Day 1): Coinbase with three 30 DCR outputs (vout 1, 2, 3 -> 90 DCR total).
         let mut cb1 = make_coinbase(1, p2pkh_script(alice_h), 30_0000_0000);
+        cb1.tx_in[0].value_in = 90_0000_0000;
         cb1.tx_out.push(TxOut {
             value: 30_0000_0000,
             version: 0,
@@ -1585,7 +1594,8 @@ mod tests {
             expiry: 0,
         };
         let mix1_id = mix1.tx_hash();
-        let cb2 = make_coinbase(2, p2pkh_script(alice_h), 10_0010_0000);
+        let mut cb2 = make_coinbase(2, p2pkh_script(alice_h), 10_0010_0000);
+        cb2.tx_in[0].value_in = 10_0000_0000;
         let mut blk2 = make_block(&blk1, 2, 1_700_000_300, 0x0001, vec![cb2, mix1], vec![]);
         blk2.header.sbits = sbits;
 
@@ -1695,7 +1705,8 @@ mod tests {
             expiry: 0,
         };
         let split_id = split_tx.tx_hash();
-        let cb3 = make_coinbase(3, p2pkh_script(alice_h), 1_000_051_824);
+        let mut cb3 = make_coinbase(3, p2pkh_script(alice_h), 1_000_051_824);
+        cb3.tx_in[0].value_in = 10_0000_0000;
         let mut blk3 = make_block(
             &blk2,
             3,
@@ -1778,7 +1789,8 @@ mod tests {
             lock_time: 0,
             expiry: 0,
         };
-        let cb5 = make_coinbase(5, p2pkh_script(alice_h), 10_0001_0000);
+        let mut cb5 = make_coinbase(5, p2pkh_script(alice_h), 10_0001_0000);
+        cb5.tx_in[0].value_in = 10_0000_0000;
         let mut blk5 = make_block(&blk4, 5, 1_700_086_700, 0x0001, vec![cb5, mix2], vec![]);
         blk5.header.sbits = sbits;
 
@@ -2132,5 +2144,212 @@ mod tests {
             orphan_seg.exists(),
             "read_status_read_only must not truncate or delete orphaned segments"
         );
+    }
+
+    #[test]
+    fn subsidy_accounting_excludes_stake_fees_handles_unclaimed_fees_vote_rounding_and_repairs_legacy_db()
+     {
+        let dir = tempdir().unwrap();
+        let store = ChainStore::open(dir.path(), DcrNetwork::Simnet, 16 * 1024 * 1024).unwrap();
+        assert_eq!(store.subsidy_accounting_version().unwrap(), Some(2));
+        assert_eq!(store.backfill_subsidies().unwrap(), 0);
+
+        let alice_h = [0x81; 20];
+        let bob_h = [0x82; 20];
+        let genesis = DcrNetwork::Simnet.params().genesis_block.clone();
+
+        // Block 1 (Day 1): Premine coinbase (100 DCR). Pending Block 2 approval.
+        let mut cb1 = make_coinbase(1, p2pkh_script(alice_h), 80_0000_0000);
+        cb1.tx_in[0].value_in = 100_0000_0000;
+        cb1.tx_out.push(TxOut {
+            value: 20_0000_0000,
+            version: 0,
+            pk_script: p2pkh_script(bob_h),
+        });
+        let cb1_id = cb1.tx_hash();
+        let blk1 = make_block(&genesis, 1, 1_700_000_000, 0x0001, vec![cb1], vec![]);
+
+        // Block 2 (Day 1, approves Block 1):
+        // - Stake tree: TreasuryBase (5 DCR) + Ticket (30 DCR, 0.25 DCR stake fee!) + TAdd (2 DCR, 0.05 DCR stake fee!).
+        // - Regular tree: regular tx (0.01 DCR fee) + Coinbase paying 10 DCR subsidy + 0.01 regular + 0.30 stake = 10.31 DCR.
+        let tbase2 = make_treasury_base(2, 5_0000_0000);
+        let ticket2 = make_sstx(cb1_id, 1, 80_0000_0000, 30_0000_0000, 2500_0000, alice_h);
+        let ticket2_id = ticket2.tx_hash();
+        let tadd2 = make_tadd(cb1_id, 2, 20_0000_0000, 2_0000_0000, 500_0000, bob_h);
+        let pay2 = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: ticket2_id,
+                    index: 2,
+                    tree: TX_TREE_STAKE,
+                },
+                sequence: u32::MAX,
+                value_in: 49_7500_0000,
+                block_height: 2,
+                block_index: 1,
+                signature_script: vec![OP_0],
+            }],
+            tx_out: vec![TxOut {
+                value: 49_7400_0000,
+                version: 0,
+                pk_script: p2pkh_script(alice_h),
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let pay2_id = pay2.tx_hash();
+        let mut cb2 = make_coinbase(2, p2pkh_script(alice_h), 10_3100_0000);
+        cb2.tx_in[0].value_in = 10_0000_0000; // consensus subsidy without fees
+        let blk2 = make_block(
+            &blk1,
+            2,
+            1_700_000_300,
+            0x0001,
+            vec![cb2, pay2],
+            vec![tbase2, ticket2, tadd2],
+        );
+
+        // Block 3 (Day 2, approves Block 2):
+        // Miner leaves 0.10 DCR regular fee AND 0.80 DCR ticket fee completely unclaimed
+        // (like historical mainnet block 4095): coinbase output == subsidy == 10 DCR.
+        let tbase3 = make_treasury_base(3, 5_0000_0000);
+        let ticket3 = make_sstx(pay2_id, 0, 49_7400_0000, 30_0000_0000, 8000_0000, alice_h);
+        let ticket3_id = ticket3.tx_hash();
+        let pay3 = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: ticket3_id,
+                    index: 2,
+                    tree: TX_TREE_STAKE,
+                },
+                sequence: u32::MAX,
+                value_in: 18_9400_0000,
+                block_height: 3,
+                block_index: 1,
+                signature_script: vec![OP_0],
+            }],
+            tx_out: vec![TxOut {
+                value: 18_8400_0000,
+                version: 0,
+                pk_script: p2pkh_script(bob_h),
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let cb3 = make_coinbase(3, p2pkh_script(alice_h), 10_0000_0000);
+        let blk3 = make_block(
+            &blk2,
+            3,
+            1_700_086_400,
+            0x0001,
+            vec![cb3, pay3],
+            vec![tbase3, ticket3],
+        );
+
+        // Block 4 (Day 2, approves Block 3):
+        // SSGen vote with 1.50 DCR stakebase (`value_in`) whose payout truncates by 2 atoms
+        // (split-ticket rounding dust).
+        let tbase4 = make_treasury_base(4, 5_0000_0000);
+        let mut vote4 = make_ssgen(
+            blk3.block_hash(),
+            3,
+            ticket2_id,
+            30_0000_0000,
+            1_5000_0000,
+            0x0001,
+            11,
+            alice_h,
+        );
+        vote4.tx_out[2].value -= 2; // 2-atom rounding truncation
+        let cb4 = make_coinbase(4, p2pkh_script(alice_h), 10_0000_0000);
+        let blk4 = make_block(
+            &blk3,
+            4,
+            1_700_086_700,
+            0x0001,
+            vec![cb4],
+            vec![tbase4, vote4],
+        );
+
+        // Block 5 (Day 2, DISAPPROVES Block 4's regular tree):
+        let tbase5 = make_treasury_base(5, 5_0000_0000);
+        let cb5 = make_coinbase(5, p2pkh_script(alice_h), 10_0000_0000);
+        let blk5 = make_block(&blk4, 5, 1_700_087_000, 0x0000, vec![cb5], vec![tbase5]);
+
+        let summary = store
+            .connect_blocks_batch(&[
+                (0, &genesis),
+                (1, &blk1),
+                (2, &blk2),
+                (3, &blk3),
+                (4, &blk4),
+                (5, &blk5),
+            ])
+            .unwrap();
+
+        // Stake fees MUST NOT inflate Block 2's pow_subsidy_atoms.
+        assert_eq!(
+            store.get_block_meta(2).unwrap().unwrap().pow_subsidy_atoms,
+            10_0000_0000
+        );
+        // Unclaimed fees MUST NOT deflate Block 3's pow_subsidy_atoms.
+        assert_eq!(
+            store.get_block_meta(3).unwrap().unwrap().pow_subsidy_atoms,
+            10_0000_0000
+        );
+        // Split-ticket vote rounding MUST still credit full consensus vote stakebase.
+        assert_eq!(
+            store.get_block_meta(4).unwrap().unwrap().pos_subsidy_atoms,
+            1_5000_0000
+        );
+
+        // Approved cumulative supply at tip 5:
+        // Day 1: blk2 approves blk1.pow (100) + blk2.tbase (5) = 105 DCR
+        // Day 2: blk3 approves blk2.pow (10) + blk3.tbase (5) = 15 DCR
+        //        blk4 approves blk3.pow (10) + blk4.tbase (5) + blk4.pos (1.5) = 16.5 DCR
+        //        blk5 disapproves blk4.pow (0) + blk5.tbase (5) = 5 DCR
+        // Total = 105 + 15 + 16.5 + 5 = 141.5 DCR (blk5.pow awaits blk6).
+        let expected_total = 141_5000_0000u64;
+        assert_eq!(summary.total_issued_atoms, expected_total);
+
+        // Sum of daily issued_atoms must equal ChainSummary.total_issued_atoms exactly.
+        let daily = store.list_daily_stats().unwrap();
+        let daily_sum: u64 = daily.iter().map(|(_, d)| d.issued_atoms).sum();
+        assert_eq!(daily_sum, expected_total);
+
+        // Verify in-place legacy repair (`backfill_subsidies`) reproduces clean v2 DB byte-for-byte.
+        let dump_clean = store.debug_dump_all_tables().unwrap();
+        store
+            .debug_corrupt_subsidies_to_legacy(6_478_800_000_000)
+            .unwrap();
+        assert_eq!(store.subsidy_accounting_version().unwrap(), None);
+        assert_ne!(
+            store.chain_summary().unwrap().total_issued_atoms,
+            expected_total
+        );
+
+        assert_eq!(store.backfill_subsidies().unwrap(), 6);
+        assert_eq!(store.subsidy_accounting_version().unwrap(), Some(2));
+        assert_eq!(store.backfill_subsidies().unwrap(), 0);
+        assert_eq!(store.debug_dump_all_tables().unwrap(), dump_clean);
+
+        // Post-repair rollbacks must undo exact approved supply without drift.
+        let after_rb4 = store.rollback_to_height(4).unwrap();
+        assert_eq!(after_rb4.total_issued_atoms, 136_5000_0000);
+        let after_rb3 = store.rollback_to_height(3).unwrap();
+        assert_eq!(after_rb3.total_issued_atoms, 120_0000_0000);
+        let after_rb1 = store.rollback_to_height(1).unwrap();
+        assert_eq!(after_rb1.total_issued_atoms, 0);
+        let daily_rb1: u64 = store
+            .list_daily_stats()
+            .unwrap()
+            .iter()
+            .map(|(_, d)| d.issued_atoms)
+            .sum();
+        assert_eq!(daily_rb1, 0);
     }
 }
