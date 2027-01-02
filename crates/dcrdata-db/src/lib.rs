@@ -2147,12 +2147,9 @@ mod tests {
     }
 
     #[test]
-    fn subsidy_accounting_excludes_stake_fees_handles_unclaimed_fees_vote_rounding_and_repairs_legacy_db()
-     {
+    fn subsidy_accounting_excludes_stake_fees_handles_unclaimed_fees_and_vote_rounding() {
         let dir = tempdir().unwrap();
         let store = ChainStore::open(dir.path(), DcrNetwork::Simnet, 16 * 1024 * 1024).unwrap();
-        assert_eq!(store.subsidy_accounting_version().unwrap(), Some(2));
-        assert_eq!(store.backfill_subsidies().unwrap(), 0);
 
         let alice_h = [0x81; 20];
         let bob_h = [0x82; 20];
@@ -2321,23 +2318,7 @@ mod tests {
         let daily_sum: u64 = daily.iter().map(|(_, d)| d.issued_atoms).sum();
         assert_eq!(daily_sum, expected_total);
 
-        // Verify in-place legacy repair (`backfill_subsidies`) reproduces clean v2 DB byte-for-byte.
-        let dump_clean = store.debug_dump_all_tables().unwrap();
-        store
-            .debug_corrupt_subsidies_to_legacy(6_478_800_000_000)
-            .unwrap();
-        assert_eq!(store.subsidy_accounting_version().unwrap(), None);
-        assert_ne!(
-            store.chain_summary().unwrap().total_issued_atoms,
-            expected_total
-        );
-
-        assert_eq!(store.backfill_subsidies().unwrap(), 6);
-        assert_eq!(store.subsidy_accounting_version().unwrap(), Some(2));
-        assert_eq!(store.backfill_subsidies().unwrap(), 0);
-        assert_eq!(store.debug_dump_all_tables().unwrap(), dump_clean);
-
-        // Post-repair rollbacks must undo exact approved supply without drift.
+        // Rollbacks must undo exact approved supply without drift.
         let after_rb4 = store.rollback_to_height(4).unwrap();
         assert_eq!(after_rb4.total_issued_atoms, 136_5000_0000);
         let after_rb3 = store.rollback_to_height(3).unwrap();
@@ -2351,5 +2332,31 @@ mod tests {
             .map(|(_, d)| d.issued_atoms)
             .sum();
         assert_eq!(daily_rb1, 0);
+    }
+
+    #[test]
+    fn rejects_legacy_schema_version_on_open_and_read_only_status() {
+        let dir = tempdir().unwrap();
+        {
+            let store = ChainStore::open(dir.path(), DcrNetwork::Simnet, 8 * 1024 * 1024).unwrap();
+            store.debug_set_schema_version(1).unwrap();
+        }
+        let open_err = ChainStore::open(dir.path(), DcrNetwork::Simnet, 8 * 1024 * 1024)
+            .err()
+            .expect("v1 schema must fail fast");
+        assert!(
+            open_err
+                .to_string()
+                .contains("unsupported chain.redb schema version 1 (expected 2)"),
+            "unexpected open error: {open_err}"
+        );
+        let status_err = ChainStore::read_status_read_only(dir.path())
+            .expect_err("read-only status must reject v1 schema");
+        assert!(
+            status_err
+                .to_string()
+                .contains("unsupported chain.redb schema version 1 (expected 2)"),
+            "unexpected status error: {status_err}"
+        );
     }
 }

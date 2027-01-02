@@ -515,10 +515,6 @@ async fn main() {
             } else {
                 None
             };
-            if let Err(e) = store.backfill_subsidies() {
-                error!("failed repairing subsidy accounting: {e}");
-                std::process::exit(1);
-            }
             if let Err(e) = store.backfill_mixing() {
                 error!("failed backfilling StakeShuffle mixing index: {e}");
                 std::process::exit(1);
@@ -771,10 +767,6 @@ async fn main() {
             headers_only,
             once,
         } => {
-            if let Err(e) = store.backfill_subsidies() {
-                error!("failed repairing subsidy accounting: {e}");
-                std::process::exit(1);
-            }
             if let Err(e) = store.backfill_mixing() {
                 error!("failed backfilling StakeShuffle mixing index: {e}");
                 std::process::exit(1);
