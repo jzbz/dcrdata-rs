@@ -778,6 +778,21 @@ pub struct AgendaSummary {
     pub choices: Vec<AgendaChoiceTally>,
 }
 
+/// Balance-tier bucket summarizing address wealth distribution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WealthBracket {
+    /// Human-readable tier label (e.g. `">= 100,000 DCR"`).
+    pub label: String,
+    /// Inclusive lower bound in atoms (`1` for the lowest non-zero tier).
+    pub min_atoms: u64,
+    /// Exclusive upper bound in atoms (`None` for the top unbounded tier).
+    pub max_atoms: Option<u64>,
+    /// Number of funded addresses in this balance tier.
+    pub address_count: u64,
+    /// Total balance in atoms held by addresses in this tier.
+    pub balance_atoms: u64,
+}
+
 /// Pre-aggregated UTC daily metrics stored in `chart_daily` (keyed by `time / 86400`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DailyStats {
@@ -797,6 +812,16 @@ pub struct DailyStats {
     pub total_fees_atoms: u64,
     /// Sum of consensus-approved newly minted supply (approved parent PoW + PoS + TreasuryBase) in atoms.
     pub issued_atoms: u64,
+    /// Consensus-approved PoW/premine/legacy-dev subsidy credited on this UTC day in atoms.
+    pub pow_subsidy_atoms: u64,
+    /// PoS vote reward subsidy credited on this UTC day in atoms.
+    pub pos_subsidy_atoms: u64,
+    /// Decentralized `TreasuryBase` subsidy credited on this UTC day in atoms.
+    pub treasury_subsidy_atoms: u64,
+    /// Exact total DCR locked in unspent `OP_SSTX` tickets at the end of this UTC day in atoms.
+    pub end_staked_atoms: u64,
+    /// Decentralized treasury balance at the end of this UTC day in atoms.
+    pub end_treasury_balance_atoms: u64,
     /// Last block's compact PoW difficulty target (`bits`).
     pub last_bits: u32,
     /// Last block's ticket price (`sbits`) in atoms.
@@ -817,6 +842,20 @@ pub struct TreeUndo {
     pub total_fees_atoms: u64,
     /// Newly issued supply contributed by this tree in atoms.
     pub issued_atoms: u64,
+    /// Approved parent PoW subsidy credited in this block (stored on `stake_undo`).
+    pub pow_issued_atoms: u64,
+    /// PoS vote subsidy credited in this block (stored on `stake_undo`).
+    pub pos_issued_atoms: u64,
+    /// `TreasuryBase` subsidy credited in this block (stored on `stake_undo`).
+    pub treasury_issued_atoms: u64,
+    /// Total atoms locked into newly created `OP_SSTX` ticket UTXOs in this tree.
+    pub staked_created_atoms: u64,
+    /// Total atoms unlocked from spent `OP_SSTX` ticket UTXOs in this tree.
+    pub staked_spent_atoms: u64,
+    /// Count of newly created `OP_SSTX` ticket UTXOs in this tree.
+    pub staked_created_count: u32,
+    /// Count of spent `OP_SSTX` ticket UTXOs in this tree.
+    pub staked_spent_count: u32,
     /// Txids created in this tree.
     pub created_txids: Vec<[u8; 32]>,
     /// Outpoints created in this tree (`(txid, vout, addr_key)`).
@@ -880,6 +919,14 @@ pub struct ChainSummary {
     pub current_pool_size: u32,
     /// Latest block's stake version.
     pub current_stake_version: u32,
+    /// Exact total DCR currently locked in unspent `OP_SSTX` ticket outputs in atoms.
+    pub staked_atoms: u64,
+    /// Exact count of currently unspent `OP_SSTX` ticket outputs (live + immature + unrevoked expired).
+    pub live_ticket_count: u64,
+    /// Total active unspent transaction outputs across the UTXO set.
+    pub live_utxo_count: u64,
+    /// Total Decred addresses with a positive unspent balance (`balance_atoms > 0`).
+    pub funded_address_count: u64,
     /// Current decentralized treasury balance in atoms.
     pub treasury_balance_atoms: u64,
     /// Cumulative `TreasuryBase` inflows in atoms.
@@ -894,6 +941,20 @@ pub struct ChainSummary {
     pub treasury_tadd_count: u64,
     /// Total `TSpend` transactions indexed.
     pub treasury_tspend_count: u64,
+}
+
+impl ChainSummary {
+    /// Share of consensus-approved circulating supply currently locked in `OP_SSTX` tickets (`0.0..=100.0`).
+    #[inline]
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn staked_percent(&self) -> f64 {
+        if self.total_issued_atoms == 0 {
+            0.0
+        } else {
+            ((self.staked_atoms as f64 / self.total_issued_atoms as f64) * 100.0).clamp(0.0, 100.0)
+        }
+    }
 }
 
 // ── StakeShuffle / CoinShuffle++ (CSPP) mixing analytics ─────────────────────

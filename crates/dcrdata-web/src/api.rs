@@ -96,6 +96,7 @@ pub async fn api_index(State(state): State<AppState>) -> Response {
             { "method": "GET",  "path": "/api/v1/treasury",             "description": "Decentralized treasury balance, totals, and recent TAdd/TSpend events" },
             { "method": "GET",  "path": "/api/v1/agendas",              "description": "On-chain consensus deployment agendas and SSGen vote tallies" },
             { "method": "GET",  "path": "/api/v1/charts",               "description": "Daily chain statistics time series" },
+            { "method": "GET",  "path": "/api/v1/richlist",             "query": "limit=<1..500>", "description": "Top funded Decred addresses and balance-tier wealth distribution" },
             { "method": "GET",  "path": "/api/v1/map/summary",          "description": "Network map summary, top countries, ASNs, and user agents" },
             { "method": "GET",  "path": "/api/v1/map/nodes",            "description": "Reachable public P2P nodes" },
             { "method": "POST", "path": "/api/v1/tools/decode",         "description": "Decode a raw hex Decred transaction" },
@@ -159,6 +160,52 @@ pub async fn api_price(State(state): State<AppState>) -> Response {
         .into_response()
 }
 
+#[derive(Serialize)]
+struct ApiStatusResponse {
+    network: &'static str,
+    version: &'static str,
+    syncing: bool,
+    header_height: Option<u32>,
+    indexed_height: Option<u32>,
+    indexed_hash: String,
+    total_txs: u64,
+    live_utxo_count: u64,
+    funded_address_count: u64,
+    total_issued_atoms: u64,
+    total_issued_dcr: String,
+    staked_atoms: u64,
+    staked_dcr: String,
+    staked_percent: f64,
+    live_ticket_count: u64,
+    anonymity_set_atoms: u64,
+    anonymity_set_dcr: String,
+    mixed_percent: f64,
+    mixed_utxo_count: u64,
+    mixed_ticket_atoms: u64,
+    mixed_ticket_count: u64,
+    total_mix_txs: u64,
+    total_mixed_split_txs: u64,
+    swap_redeem_count: u64,
+    swap_redeem_atoms: u64,
+    swap_redeem_dcr: String,
+    swap_refund_count: u64,
+    swap_refund_atoms: u64,
+    swap_refund_dcr: String,
+    ticket_price_atoms: u64,
+    ticket_price_dcr: String,
+    ticket_pool_size: u32,
+    stake_version: u32,
+    total_tickets: u64,
+    total_votes: u64,
+    total_revocations: u64,
+    treasury_balance_atoms: u64,
+    treasury_balance_dcr: String,
+    mempool_txs: usize,
+    mempool_bytes: usize,
+    reachable_nodes: usize,
+    discovered_nodes: usize,
+}
+
 /// `GET /api/v1/status` — returns chain, staking, treasury, mempool, and network-map health summary.
 pub async fn api_status(State(state): State<AppState>) -> Response {
     let store = Arc::clone(&state.store);
@@ -183,44 +230,50 @@ pub async fn api_status(State(state): State<AppState>) -> Response {
 
     (
         code,
-        Json(json!({
-            "network": state.network.id(),
-            "version": env!("CARGO_PKG_VERSION"),
-            "syncing": sync.syncing,
-            "header_height": summary.header_height,
-            "indexed_height": summary.indexed_height,
-            "indexed_hash": Hash(summary.indexed_hash).to_string(),
-            "total_txs": summary.total_txs,
-            "total_issued_atoms": summary.total_issued_atoms,
-            "total_issued_dcr": fmt_dcr(summary.total_issued_atoms),
-            "anonymity_set_atoms": mix.anonymity_set_atoms,
-            "anonymity_set_dcr": fmt_dcr(mix.anonymity_set_atoms),
-            "mixed_percent": mix.mixed_percent(summary.total_issued_atoms),
-            "mixed_utxo_count": mix.mixed_utxo_count,
-            "mixed_ticket_atoms": mix.mixed_ticket_atoms,
-            "mixed_ticket_count": mix.mixed_ticket_count,
-            "total_mix_txs": mix.total_mix_txs,
-            "total_mixed_split_txs": mix.total_mixed_split_txs,
-            "swap_redeem_count": swaps.total_redeem_count,
-            "swap_redeem_atoms": swaps.total_redeem_atoms,
-            "swap_redeem_dcr": fmt_dcr(swaps.total_redeem_atoms),
-            "swap_refund_count": swaps.total_refund_count,
-            "swap_refund_atoms": swaps.total_refund_atoms,
-            "swap_refund_dcr": fmt_dcr(swaps.total_refund_atoms),
-            "ticket_price_atoms": summary.current_sbits,
-            "ticket_price_dcr": fmt_dcr(summary.current_sbits),
-            "ticket_pool_size": summary.current_pool_size,
-            "stake_version": summary.current_stake_version,
-            "total_tickets": summary.total_tickets,
-            "total_votes": summary.total_votes,
-            "total_revocations": summary.total_revocations,
-            "treasury_balance_atoms": summary.treasury_balance_atoms,
-            "treasury_balance_dcr": fmt_dcr(summary.treasury_balance_atoms),
-            "mempool_txs": mempool_txs,
-            "mempool_bytes": mempool_bytes,
-            "reachable_nodes": net.summary.total_reachable,
-            "discovered_nodes": net.summary.total_discovered,
-        })),
+        Json(ApiStatusResponse {
+            network: state.network.id(),
+            version: env!("CARGO_PKG_VERSION"),
+            syncing: sync.syncing,
+            header_height: summary.header_height,
+            indexed_height: summary.indexed_height,
+            indexed_hash: Hash(summary.indexed_hash).to_string(),
+            total_txs: summary.total_txs,
+            live_utxo_count: summary.live_utxo_count,
+            funded_address_count: summary.funded_address_count,
+            total_issued_atoms: summary.total_issued_atoms,
+            total_issued_dcr: fmt_dcr(summary.total_issued_atoms),
+            staked_atoms: summary.staked_atoms,
+            staked_dcr: fmt_dcr(summary.staked_atoms),
+            staked_percent: summary.staked_percent(),
+            live_ticket_count: summary.live_ticket_count,
+            anonymity_set_atoms: mix.anonymity_set_atoms,
+            anonymity_set_dcr: fmt_dcr(mix.anonymity_set_atoms),
+            mixed_percent: mix.mixed_percent(summary.total_issued_atoms),
+            mixed_utxo_count: mix.mixed_utxo_count,
+            mixed_ticket_atoms: mix.mixed_ticket_atoms,
+            mixed_ticket_count: mix.mixed_ticket_count,
+            total_mix_txs: mix.total_mix_txs,
+            total_mixed_split_txs: mix.total_mixed_split_txs,
+            swap_redeem_count: swaps.total_redeem_count,
+            swap_redeem_atoms: swaps.total_redeem_atoms,
+            swap_redeem_dcr: fmt_dcr(swaps.total_redeem_atoms),
+            swap_refund_count: swaps.total_refund_count,
+            swap_refund_atoms: swaps.total_refund_atoms,
+            swap_refund_dcr: fmt_dcr(swaps.total_refund_atoms),
+            ticket_price_atoms: summary.current_sbits,
+            ticket_price_dcr: fmt_dcr(summary.current_sbits),
+            ticket_pool_size: summary.current_pool_size,
+            stake_version: summary.current_stake_version,
+            total_tickets: summary.total_tickets,
+            total_votes: summary.total_votes,
+            total_revocations: summary.total_revocations,
+            treasury_balance_atoms: summary.treasury_balance_atoms,
+            treasury_balance_dcr: fmt_dcr(summary.treasury_balance_atoms),
+            mempool_txs,
+            mempool_bytes,
+            reachable_nodes: net.summary.total_reachable,
+            discovered_nodes: net.summary.total_discovered,
+        }),
     )
         .into_response()
 }
@@ -594,6 +647,10 @@ pub async fn api_staking(State(state): State<AppState>) -> Response {
         let target_pool = u32::from(params.ticket_pool_size) * u32::from(params.tickets_per_block);
         Json(json!({
             "indexed_height": summary.indexed_height,
+            "staked_atoms": summary.staked_atoms,
+            "staked_dcr": fmt_dcr(summary.staked_atoms),
+            "staked_percent": summary.staked_percent(),
+            "live_ticket_count": summary.live_ticket_count,
             "ticket_price_atoms": summary.current_sbits,
             "ticket_price_dcr": fmt_dcr(summary.current_sbits),
             "pool_size": summary.current_pool_size,
@@ -890,6 +947,86 @@ pub async fn api_charts(
     Extension(caches): Extension<WebCaches>,
 ) -> Response {
     run_blocking(move || json_bytes_response(caches.charts_api_json(&state.store))).await
+}
+
+#[derive(Deserialize)]
+pub struct ApiRichlistQuery {
+    limit: Option<u32>,
+}
+
+/// `GET /api/v1/richlist`
+#[allow(clippy::cast_precision_loss)]
+pub async fn api_richlist(
+    State(state): State<AppState>,
+    Query(q): Query<ApiRichlistQuery>,
+) -> Response {
+    let limit = q.limit.unwrap_or(100).clamp(1, 500) as usize;
+    let store = Arc::clone(&state.store);
+    let network = state.network;
+    let (summary, rich_raw, dist_raw) = tokio::task::spawn_blocking(move || {
+        let summary = store.chain_summary().unwrap_or_default();
+        let rich = store.list_rich_addresses(limit).unwrap_or_default();
+        let dist = store.wealth_distribution_arc().unwrap_or_default();
+        (summary, rich, dist)
+    })
+    .await
+    .unwrap_or_default();
+
+    let issued = summary.total_issued_atoms;
+    let richlist: Vec<_> = rich_raw
+        .into_iter()
+        .enumerate()
+        .map(|(i, (ak, totals))| {
+            let pct = if issued > 0 {
+                (totals.balance_atoms as f64 / issued as f64) * 100.0
+            } else {
+                0.0
+            };
+            json!({
+                "rank": i + 1,
+                "address": ak.to_address_string(network).unwrap_or_default(),
+                "kind": ak.kind_label(),
+                "balance_atoms": totals.balance_atoms,
+                "balance_dcr": fmt_dcr(totals.balance_atoms),
+                "supply_percent": pct,
+                "utxo_count": totals.utxo_count,
+                "tx_count": totals.tx_count,
+                "received_atoms": totals.received_atoms,
+                "spent_atoms": totals.spent_atoms,
+            })
+        })
+        .collect();
+
+    let distribution: Vec<_> = dist_raw
+        .iter()
+        .map(|b| {
+            let supply_pct = if issued > 0 {
+                (b.balance_atoms as f64 / issued as f64) * 100.0
+            } else {
+                0.0
+            };
+            json!({
+                "label": b.label,
+                "min_atoms": b.min_atoms,
+                "max_atoms": b.max_atoms,
+                "address_count": b.address_count,
+                "balance_atoms": b.balance_atoms,
+                "balance_dcr": fmt_dcr(b.balance_atoms),
+                "supply_percent": supply_pct,
+            })
+        })
+        .collect();
+
+    Json(json!({
+        "indexed_height": summary.indexed_height,
+        "total_issued_atoms": issued,
+        "total_issued_dcr": fmt_dcr(issued),
+        "funded_address_count": summary.funded_address_count,
+        "live_utxo_count": summary.live_utxo_count,
+        "distribution": distribution,
+        "richlist": richlist,
+    }))
+    .into_response()
 }
 
 // ── Protocol Tools APIs ──────────────────────────────────────────────────────

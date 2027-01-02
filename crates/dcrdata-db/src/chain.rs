@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex};
 use dcroxide_chainhash::Hash;
 use dcroxide_wire::{BlockHeader, MsgBlock, MsgTx};
 use redb::{
-    Database, Durability, ReadOnlyDatabase, ReadableDatabase, ReadableTable, Table, TableDefinition,
+    Database, Durability, ReadOnlyDatabase, ReadableDatabase, ReadableTable, ReadableTableMetadata,
+    Table, TableDefinition,
 };
 
 use crate::blobs::{BlockBlobStore, PreparedBlob};
@@ -25,8 +26,8 @@ use crate::types::{
     MIX_UTXO_FLAG_TICKET, MixEvent, MixTreeUndo, MixTxKind, MixingSummary, PowEra,
     ResolvedAddrUtxo, ScriptKind, SwapDirection, SwapEvent, SwapStatus, SwapSummary, SwapUndoEvent,
     TreasuryEvent, TreasuryEventKind, TreeUndo, TxKind, TxLoc, TxSwapAnnotation, TxSwapRole,
-    UtxoEntry, classify_mix_tx, classify_tx, cspp_denom_index, extract_swap_from_sig_script,
-    infer_dex_swap_direction,
+    UtxoEntry, WealthBracket, classify_mix_tx, classify_tx, cspp_denom_index,
+    extract_swap_from_sig_script, infer_dex_swap_direction,
 };
 
 /// Maximum possible Decred supply in atoms (21,000,000 DCR).
@@ -200,7 +201,6 @@ const META_KEY_SCHEMA: &str = "schema_version";
 const META_KEY_NETWORK: &str = "network";
 const META_KEY_SUMMARY: &str = "chain_summary";
 const META_KEY_MIXING_SUMMARY: &str = "mixing_summary";
-const META_KEY_MIXING_BACKFILLED: &str = "mixing_backfilled_height";
 const META_KEY_SWAP_SUMMARY: &str = "swap_summary";
 
 // ── redb table definitions ───────────────────────────────────────────────────
@@ -217,6 +217,9 @@ const UTXOS: TableDefinition<OutPointKey<'_>, &[u8]> = TableDefinition::new("utx
 const SPENT_BY: TableDefinition<OutPointKey<'_>, OutPointKey<'_>> =
     TableDefinition::new("spent_by");
 const ADDR_SUMMARY: TableDefinition<&[u8], &[u8]> = TableDefinition::new("addr_summary");
+/// Secondary index for rich-list & wealth-distribution queries: `(balance_atoms, addr_key_21) -> ()`
+/// (contains only funded addresses with `balance_atoms > 0`).
+const ADDR_BY_BALANCE: TableDefinition<(u64, &[u8]), ()> = TableDefinition::new("addr_by_balance");
 /// Key: `(addr_key_21, height, tree, tx_index)` -> signed net atoms delta for that tx.
 const ADDR_TXS: TableDefinition<(&[u8], u32, u8, u32), i64> = TableDefinition::new("addr_txs");
 const ADDR_UTXOS: TableDefinition<(&[u8], &[u8], u32), u64> = TableDefinition::new("addr_utxos");
@@ -392,10 +395,11 @@ struct TreeAddrDelta {
 
 type DailyStatsCacheKey = (Option<u32>, [u8; 32]);
 type DailyStatsCache = Mutex<Option<(DailyStatsCacheKey, Arc<Vec<(u32, DailyStats)>>)>>;
-type DailyMixCacheKey = (Option<u32>, [u8; 32], Option<u32>, u64, u64);
+type DailyMixCacheKey = (Option<u32>, [u8; 32], u64, u64);
 type DailyMixCache = Mutex<Option<(DailyMixCacheKey, Arc<Vec<(u32, DailyMixStats)>>)>>;
 type DailySwapCacheKey = (Option<u32>, [u8; 32], u64, u64);
 type DailySwapCache = Mutex<Option<(DailySwapCacheKey, Arc<Vec<(u32, DailySwapStats)>>)>>;
+type WealthDistCache = Mutex<Option<(DailyStatsCacheKey, Arc<Vec<WealthBracket>>)>>;
 
 /// Embedded `redb` + LZ4-segment Decred blockchain store.
 pub struct ChainStore {
@@ -407,6 +411,7 @@ pub struct ChainStore {
     daily_stats_cache: DailyStatsCache,
     daily_mix_cache: DailyMixCache,
     daily_swap_cache: DailySwapCache,
+    wealth_dist_cache: WealthDistCache,
     network: DcrNetwork,
 }
 
@@ -439,6 +444,7 @@ impl ChainStore {
             daily_stats_cache: Mutex::new(None),
             daily_mix_cache: Mutex::new(None),
             daily_swap_cache: Mutex::new(None),
+            wealth_dist_cache: Mutex::new(None),
             network,
         };
         store.init_tables()?;
@@ -477,7 +483,7 @@ impl ChainStore {
     /// write transactions, or running `reconcile_blob_tail()`.
     pub fn read_status_read_only(
         data_dir: impl AsRef<Path>,
-    ) -> Result<(ChainSummary, Option<u32>, MixingSummary, SwapSummary)> {
+    ) -> Result<(ChainSummary, MixingSummary, SwapSummary)> {
         let db_path = data_dir.as_ref().join("chain.redb");
         let db = ReadOnlyDatabase::open(&db_path)?;
         let txn = db.begin_read()?;
@@ -486,7 +492,6 @@ impl ChainStore {
             Err(redb::TableError::TableDoesNotExist(_)) => {
                 return Ok((
                     ChainSummary::default(),
-                    None,
                     MixingSummary::default(),
                     SwapSummary::default(),
                 ));
@@ -507,10 +512,6 @@ impl ChainStore {
             Some(v) => decode(v.value())?,
             None => ChainSummary::default(),
         };
-        let mix_backfilled = meta
-            .get(META_KEY_MIXING_BACKFILLED)?
-            .map(|v| decode(v.value()))
-            .transpose()?;
         let mix_summary = match meta.get(META_KEY_MIXING_SUMMARY)? {
             Some(v) => decode(v.value())?,
             None => MixingSummary::default(),
@@ -519,7 +520,7 @@ impl ChainStore {
             Some(v) => decode(v.value())?,
             None => SwapSummary::default(),
         };
-        Ok((summary, mix_backfilled, mix_summary, swap_summary))
+        Ok((summary, mix_summary, swap_summary))
     }
 
     /// Rewinds `blocks/blkNNNNN.dat` to the exact end offset of the highest committed block
@@ -574,6 +575,7 @@ impl ChainStore {
             let _ = txn.open_table(UTXOS)?;
             let _ = txn.open_table(SPENT_BY)?;
             let _ = txn.open_table(ADDR_SUMMARY)?;
+            let _ = txn.open_table(ADDR_BY_BALANCE)?;
             let _ = txn.open_table(ADDR_TXS)?;
             let _ = txn.open_table(ADDR_UTXOS)?;
             let _ = txn.open_table(TREASURY_EVENTS)?;
@@ -930,6 +932,7 @@ impl ChainStore {
                 let mut utxos_tbl = txn.open_table(UTXOS)?;
                 let mut spent_by_tbl = txn.open_table(SPENT_BY)?;
                 let mut addr_summary_tbl = txn.open_table(ADDR_SUMMARY)?;
+                let mut addr_by_balance_tbl = txn.open_table(ADDR_BY_BALANCE)?;
                 let mut addr_txs_tbl = txn.open_table(ADDR_TXS)?;
                 let mut addr_utxos_tbl = txn.open_table(ADDR_UTXOS)?;
                 let mut treasury_events_tbl = txn.open_table(TREASURY_EVENTS)?;
@@ -961,12 +964,7 @@ impl ChainStore {
                     .map(|v| decode(v.value()))
                     .transpose()?
                     .unwrap_or_default();
-                let mixing_backfilled_height: Option<u32> = meta_tbl
-                    .get(META_KEY_MIXING_BACKFILLED)?
-                    .map(|v| decode(v.value()))
-                    .transpose()?;
-                let mixing_enabled = mixing_backfilled_height == summary.indexed_height;
-                let has_db_mixed_utxos = mixing_enabled && mixing_summary.mixed_utxo_count > 0;
+                let has_db_mixed_utxos = mixing_summary.mixed_utxo_count > 0;
                 let mut any_disapproved = false;
 
                 let mut overlay = BatchOverlay::default();
@@ -1096,11 +1094,19 @@ impl ChainStore {
                             summary.total_txs = summary
                                 .total_txs
                                 .saturating_sub(u64::from(reg_undo.tx_count));
+                            summary.staked_atoms = summary
+                                .staked_atoms
+                                .saturating_add(reg_undo.staked_spent_atoms)
+                                .saturating_sub(reg_undo.staked_created_atoms);
+                            summary.live_ticket_count = summary
+                                .live_ticket_count
+                                .saturating_add(u64::from(reg_undo.staked_spent_count))
+                                .saturating_sub(u64::from(reg_undo.staked_created_count));
 
                             overlay.undo_log.insert_any(parent_h, parent_undo);
                         }
 
-                        if mixing_enabled {
+                        {
                             let parent_mix_undo_opt = overlay
                                 .mix_undo
                                 .get(parent_h, |h| {
@@ -1199,7 +1205,7 @@ impl ChainStore {
                         preseeded_sbss,
                         &utxos_tbl,
                         &mixed_utxos_tbl,
-                        mixing_enabled.then_some((&mut mixing_summary, has_db_mixed_utxos)),
+                        Some((&mut mixing_summary, has_db_mixed_utxos)),
                         &mut overlay,
                     )?;
 
@@ -1220,7 +1226,7 @@ impl ChainStore {
                         &blocks_tbl,
                         &utxos_tbl,
                         &mixed_utxos_tbl,
-                        mixing_enabled.then_some((&mut mixing_summary, has_db_mixed_utxos)),
+                        Some((&mut mixing_summary, has_db_mixed_utxos)),
                         &mut swap_summary,
                         &mut overlay,
                     )?;
@@ -1248,6 +1254,9 @@ impl ChainStore {
                         .saturating_add(stake_res.pos_subsidy_atoms)
                         .saturating_add(stake_res.treasury_subsidy_atoms);
                     stake_res.undo.issued_atoms = total_block_issued;
+                    stake_res.undo.pow_issued_atoms = approved_parent_pow;
+                    stake_res.undo.pos_issued_atoms = stake_res.pos_subsidy_atoms;
+                    stake_res.undo.treasury_issued_atoms = stake_res.treasury_subsidy_atoms;
 
                     // 3. Stage `BlockMeta` and `height_by_hash`.
                     let block_meta = BlockMeta {
@@ -1293,8 +1302,63 @@ impl ChainStore {
                         .block_final_state
                         .insert_fresh(*height, block.header.final_state);
 
-                    // 4. Update UTC daily chart aggregates.
+                    // 4. Advance ChainSummary before updating daily end-of-day gauges.
                     let day = block.header.timestamp / 86_400;
+                    summary.indexed_height = Some(*height);
+                    summary.indexed_hash = block_hash_bytes;
+                    summary.total_issued_atoms = summary
+                        .total_issued_atoms
+                        .saturating_add(total_block_issued);
+                    summary.total_txs = summary.total_txs.saturating_add(block_tx_total);
+                    summary.total_tickets = summary
+                        .total_tickets
+                        .saturating_add(u64::from(stake_res.tickets));
+                    summary.total_votes = summary
+                        .total_votes
+                        .saturating_add(u64::from(stake_res.votes));
+                    summary.total_revocations = summary
+                        .total_revocations
+                        .saturating_add(u64::from(stake_res.revocations));
+                    summary.current_sbits = block.header.sbits.max(0) as u64;
+                    summary.current_pool_size = block.header.pool_size;
+                    summary.current_stake_version = block.header.stake_version;
+                    summary.staked_atoms = summary
+                        .staked_atoms
+                        .saturating_add(stake_res.undo.staked_created_atoms)
+                        .saturating_add(regular_undo.staked_created_atoms)
+                        .saturating_sub(stake_res.undo.staked_spent_atoms)
+                        .saturating_sub(regular_undo.staked_spent_atoms);
+                    summary.live_ticket_count = summary
+                        .live_ticket_count
+                        .saturating_add(u64::from(stake_res.undo.staked_created_count))
+                        .saturating_add(u64::from(regular_undo.staked_created_count))
+                        .saturating_sub(u64::from(stake_res.undo.staked_spent_count))
+                        .saturating_sub(u64::from(regular_undo.staked_spent_count));
+                    summary.treasury_balance_atoms = summary
+                        .treasury_balance_atoms
+                        .saturating_add(stake_res.treasury_subsidy_atoms)
+                        .saturating_add(stake_res.tadd_atoms)
+                        .saturating_sub(stake_res.tspend_debited_atoms);
+                    summary.treasury_tbase_atoms = summary
+                        .treasury_tbase_atoms
+                        .saturating_add(stake_res.treasury_subsidy_atoms);
+                    summary.treasury_tadd_atoms = summary
+                        .treasury_tadd_atoms
+                        .saturating_add(stake_res.tadd_atoms);
+                    summary.treasury_tspend_atoms = summary
+                        .treasury_tspend_atoms
+                        .saturating_add(stake_res.tspend_payout_atoms);
+                    summary.treasury_tbase_count = summary
+                        .treasury_tbase_count
+                        .saturating_add(stake_res.tbase_count);
+                    summary.treasury_tadd_count = summary
+                        .treasury_tadd_count
+                        .saturating_add(stake_res.tadd_count);
+                    summary.treasury_tspend_count = summary
+                        .treasury_tspend_count
+                        .saturating_add(stake_res.tspend_count);
+
+                    // 5. Update UTC daily chart aggregates.
                     let mut daily: DailyStats = overlay
                         .chart_daily
                         .get(day, |d| {
@@ -1319,12 +1383,22 @@ impl ChainStore {
                     daily.total_fees_atoms =
                         daily.total_fees_atoms.saturating_add(total_fees_atoms);
                     daily.issued_atoms = daily.issued_atoms.saturating_add(total_block_issued);
+                    daily.pow_subsidy_atoms =
+                        daily.pow_subsidy_atoms.saturating_add(approved_parent_pow);
+                    daily.pos_subsidy_atoms = daily
+                        .pos_subsidy_atoms
+                        .saturating_add(stake_res.pos_subsidy_atoms);
+                    daily.treasury_subsidy_atoms = daily
+                        .treasury_subsidy_atoms
+                        .saturating_add(stake_res.treasury_subsidy_atoms);
+                    daily.end_staked_atoms = summary.staked_atoms;
+                    daily.end_treasury_balance_atoms = summary.treasury_balance_atoms;
                     daily.last_bits = block.header.bits;
                     daily.last_sbits = block.header.sbits.max(0) as u64;
                     daily.last_pool_size = block.header.pool_size;
                     overlay.chart_daily.insert_any(day, daily);
 
-                    // 5. Stage rolling undo record and prune entries beyond MAX_UNDO_DEPTH.
+                    // 6. Stage rolling undo record and prune entries beyond MAX_UNDO_DEPTH.
                     let undo = BlockUndo {
                         block_hash: block_hash_bytes,
                         day,
@@ -1350,51 +1424,8 @@ impl ChainStore {
                         overlay.undo_log.remove_blind(prune_h);
                     }
 
-                    // 6. Advance ChainSummary.
-                    summary.indexed_height = Some(*height);
-                    summary.indexed_hash = block_hash_bytes;
-                    summary.total_issued_atoms = summary
-                        .total_issued_atoms
-                        .saturating_add(total_block_issued);
-                    summary.total_txs = summary.total_txs.saturating_add(block_tx_total);
-                    summary.total_tickets = summary
-                        .total_tickets
-                        .saturating_add(u64::from(stake_res.tickets));
-                    summary.total_votes = summary
-                        .total_votes
-                        .saturating_add(u64::from(stake_res.votes));
-                    summary.total_revocations = summary
-                        .total_revocations
-                        .saturating_add(u64::from(stake_res.revocations));
-                    summary.current_sbits = block.header.sbits.max(0) as u64;
-                    summary.current_pool_size = block.header.pool_size;
-                    summary.current_stake_version = block.header.stake_version;
-                    summary.treasury_balance_atoms = summary
-                        .treasury_balance_atoms
-                        .saturating_add(stake_res.treasury_subsidy_atoms)
-                        .saturating_add(stake_res.tadd_atoms)
-                        .saturating_sub(stake_res.tspend_debited_atoms);
-                    summary.treasury_tbase_atoms = summary
-                        .treasury_tbase_atoms
-                        .saturating_add(stake_res.treasury_subsidy_atoms);
-                    summary.treasury_tadd_atoms = summary
-                        .treasury_tadd_atoms
-                        .saturating_add(stake_res.tadd_atoms);
-                    summary.treasury_tspend_atoms = summary
-                        .treasury_tspend_atoms
-                        .saturating_add(stake_res.tspend_payout_atoms);
-                    summary.treasury_tbase_count = summary
-                        .treasury_tbase_count
-                        .saturating_add(stake_res.tbase_count);
-                    summary.treasury_tadd_count = summary
-                        .treasury_tadd_count
-                        .saturating_add(stake_res.tadd_count);
-                    summary.treasury_tspend_count = summary
-                        .treasury_tspend_count
-                        .saturating_add(stake_res.tspend_count);
-
                     // 7. Update daily StakeShuffle mixing stats and rolling mixing undo log.
-                    if mixing_enabled {
+                    {
                         let has_mixing = mixing_summary.total_all_mix_txs() > 0;
                         if has_mixing {
                             let mut mix_daily: DailyMixStats = overlay
@@ -1474,6 +1505,7 @@ impl ChainStore {
                     &mut utxos_tbl,
                     &mut spent_by_tbl,
                     &mut addr_summary_tbl,
+                    &mut addr_by_balance_tbl,
                     &mut addr_txs_tbl,
                     &mut addr_utxos_tbl,
                     &mut treasury_events_tbl,
@@ -1490,20 +1522,14 @@ impl ChainStore {
                     &mut swap_daily_tbl,
                     &mut swap_undo_tbl,
                 )?;
+                summary.live_utxo_count = utxos_tbl.len()?;
+                summary.funded_address_count = addr_by_balance_tbl.len()?;
                 meta_tbl.insert(META_KEY_SUMMARY, encode(&summary)?.as_slice())?;
-                if mixing_enabled {
-                    if any_disapproved {
-                        refresh_mix_height_bounds(&mut mixing_summary, &mix_events_tbl)?;
-                    }
-                    meta_tbl
-                        .insert(META_KEY_MIXING_SUMMARY, encode(&mixing_summary)?.as_slice())?;
-                    if let Some(tip_h) = summary.indexed_height {
-                        meta_tbl.insert(META_KEY_MIXING_BACKFILLED, encode(&tip_h)?.as_slice())?;
-                    }
-                }
                 if any_disapproved {
+                    refresh_mix_height_bounds(&mut mixing_summary, &mix_events_tbl)?;
                     refresh_swap_height_bounds(&mut swap_summary, &swap_events_tbl)?;
                 }
+                meta_tbl.insert(META_KEY_MIXING_SUMMARY, encode(&mixing_summary)?.as_slice())?;
                 meta_tbl.insert(META_KEY_SWAP_SUMMARY, encode(&swap_summary)?.as_slice())?;
                 let confirmed_txids = if collect_txids {
                     blocks
@@ -1544,6 +1570,7 @@ impl ChainStore {
             let mut utxos_tbl = txn.open_table(UTXOS)?;
             let mut spent_by_tbl = txn.open_table(SPENT_BY)?;
             let mut addr_summary_tbl = txn.open_table(ADDR_SUMMARY)?;
+            let mut addr_by_balance_tbl = txn.open_table(ADDR_BY_BALANCE)?;
             let mut addr_txs_tbl = txn.open_table(ADDR_TXS)?;
             let mut addr_utxos_tbl = txn.open_table(ADDR_UTXOS)?;
             let mut treasury_events_tbl = txn.open_table(TREASURY_EVENTS)?;
@@ -1576,10 +1603,6 @@ impl ChainStore {
                 .map(|v| decode(v.value()))
                 .transpose()?
                 .unwrap_or_default();
-            let mixing_backfilled_height: Option<u32> = meta_tbl
-                .get(META_KEY_MIXING_BACKFILLED)?
-                .map(|v| decode(v.value()))
-                .transpose()?;
 
             let Some(current_tip) = summary.indexed_height else {
                 return Ok(summary);
@@ -1587,7 +1610,6 @@ impl ChainStore {
             if target_height >= current_tip {
                 return Ok(summary);
             }
-            let mixing_enabled = mixing_backfilled_height == Some(current_tip);
 
             let mut overlay = BatchOverlay::default();
             let mut legacy_sbss_addrs: HashSet<AddrKey> = HashSet::new();
@@ -1637,11 +1659,9 @@ impl ChainStore {
                 undo_tree_changes(h, &undo.stake_undo, false, &tx_loc_tbl, &mut overlay)?;
 
                 // Reverse StakeShuffle mixing state (regular tree first, then stake tree).
-                if mixing_enabled
-                    && let Some(mix_undo) = overlay.mix_undo.remove_returning(h, |k| {
-                        mix_undo_tbl.get(k)?.map(|v| decode(v.value())).transpose()
-                    })?
-                {
+                if let Some(mix_undo) = overlay.mix_undo.remove_returning(h, |k| {
+                    mix_undo_tbl.get(k)?.map(|v| decode(v.value())).transpose()
+                })? {
                     undo_mix_tree_changes(
                         h,
                         &mix_undo.regular_undo,
@@ -1740,6 +1760,15 @@ impl ChainStore {
                         daily.total_size_bytes.saturating_sub(u64::from(undo.size));
                     daily.total_fees_atoms = daily.total_fees_atoms.saturating_sub(block_fees);
                     daily.issued_atoms = daily.issued_atoms.saturating_sub(block_issued);
+                    daily.pow_subsidy_atoms = daily
+                        .pow_subsidy_atoms
+                        .saturating_sub(undo.stake_undo.pow_issued_atoms);
+                    daily.pos_subsidy_atoms = daily
+                        .pos_subsidy_atoms
+                        .saturating_sub(undo.stake_undo.pos_issued_atoms);
+                    daily.treasury_subsidy_atoms = daily
+                        .treasury_subsidy_atoms
+                        .saturating_sub(undo.stake_undo.treasury_issued_atoms);
                     if daily.block_count == 0 {
                         surviving_touched_days.remove(&undo.day);
                         overlay.chart_daily.remove_blind(undo.day);
@@ -1770,6 +1799,18 @@ impl ChainStore {
                 summary.total_revocations = summary
                     .total_revocations
                     .saturating_sub(u64::from(undo.stake_counts.2));
+                summary.staked_atoms = summary
+                    .staked_atoms
+                    .saturating_add(undo.regular_undo.staked_spent_atoms)
+                    .saturating_add(undo.stake_undo.staked_spent_atoms)
+                    .saturating_sub(undo.regular_undo.staked_created_atoms)
+                    .saturating_sub(undo.stake_undo.staked_created_atoms);
+                summary.live_ticket_count = summary
+                    .live_ticket_count
+                    .saturating_add(u64::from(undo.regular_undo.staked_spent_count))
+                    .saturating_add(u64::from(undo.stake_undo.staked_spent_count))
+                    .saturating_sub(u64::from(undo.regular_undo.staked_created_count))
+                    .saturating_sub(u64::from(undo.stake_undo.staked_created_count));
                 summary.treasury_balance_atoms = summary
                     .treasury_balance_atoms
                     .saturating_add(tspend_debited)
@@ -1826,7 +1867,7 @@ impl ChainStore {
                             &blocks_tbl,
                             &utxos_tbl,
                             &mixed_utxos_tbl,
-                            mixing_enabled.then_some((&mut mixing_summary, true)),
+                            Some((&mut mixing_summary, true)),
                             &mut swap_summary,
                             &mut overlay,
                         )?;
@@ -1856,6 +1897,14 @@ impl ChainStore {
                         summary.total_txs = summary
                             .total_txs
                             .saturating_add(u64::from(restored_reg_undo.tx_count));
+                        summary.staked_atoms = summary
+                            .staked_atoms
+                            .saturating_add(restored_reg_undo.staked_created_atoms)
+                            .saturating_sub(restored_reg_undo.staked_spent_atoms);
+                        summary.live_ticket_count = summary
+                            .live_ticket_count
+                            .saturating_add(u64::from(restored_reg_undo.staked_created_count))
+                            .saturating_sub(u64::from(restored_reg_undo.staked_spent_count));
 
                         let parent_undo_opt = overlay
                             .undo_log
@@ -1868,7 +1917,7 @@ impl ChainStore {
                             overlay.undo_log.insert_any(parent_h, parent_undo);
                         }
 
-                        if mixing_enabled {
+                        {
                             let parent_mix_undo_opt = overlay
                                 .mix_undo
                                 .get(parent_h, |k| {
@@ -1958,6 +2007,7 @@ impl ChainStore {
                 &mut utxos_tbl,
                 &mut spent_by_tbl,
                 &mut addr_summary_tbl,
+                &mut addr_by_balance_tbl,
                 &mut addr_txs_tbl,
                 &mut addr_utxos_tbl,
                 &mut treasury_events_tbl,
@@ -2008,13 +2058,16 @@ impl ChainStore {
                     .get(ak_bytes)?
                     .map(|v| decode::<AddrTotals>(v.value()))
                     .transpose()?;
-                if let Some(mut totals) = existing {
+                let old_bal = existing.map_or(0, |t| t.balance_atoms);
+                let new_bal = if let Some(mut totals) = existing {
                     totals.balance_atoms = exact_balance;
                     totals.utxo_count = exact_utxos;
                     if totals.tx_count == 0 && totals.utxo_count == 0 {
                         addr_summary_tbl.remove(ak_bytes)?;
+                        0
                     } else {
                         addr_summary_tbl.insert(ak_bytes, encode(&totals)?.as_slice())?;
+                        totals.balance_atoms
                     }
                 } else if exact_utxos > 0 {
                     let mut exact_txs = 0u64;
@@ -2032,6 +2085,17 @@ impl ChainStore {
                         utxo_count: exact_utxos,
                     };
                     addr_summary_tbl.insert(ak_bytes, encode(&totals)?.as_slice())?;
+                    totals.balance_atoms
+                } else {
+                    0
+                };
+                if old_bal != new_bal {
+                    if old_bal > 0 {
+                        addr_by_balance_tbl.remove((old_bal, ak_bytes))?;
+                    }
+                    if new_bal > 0 {
+                        addr_by_balance_tbl.insert((new_bal, ak_bytes), ())?;
+                    }
                 }
             }
 
@@ -2045,6 +2109,8 @@ impl ChainStore {
                     tip_daily.last_bits = new_tip_meta.bits;
                     tip_daily.last_sbits = new_tip_meta.sbits.max(0) as u64;
                     tip_daily.last_pool_size = new_tip_meta.pool_size;
+                    tip_daily.end_staked_atoms = summary.staked_atoms;
+                    tip_daily.end_treasury_balance_atoms = summary.treasury_balance_atoms;
                     chart_daily_tbl.insert(tip_day, encode(&tip_daily)?.as_slice())?;
                 }
             }
@@ -2079,28 +2145,21 @@ impl ChainStore {
             summary.current_sbits = new_tip_meta.sbits.max(0) as u64;
             summary.current_pool_size = new_tip_meta.pool_size;
             summary.current_stake_version = new_tip_meta.stake_version;
+            summary.live_utxo_count = utxos_tbl.len()?;
+            summary.funded_address_count = addr_by_balance_tbl.len()?;
             meta_tbl.insert(META_KEY_SUMMARY, encode(&summary)?.as_slice())?;
-            if mixing_enabled {
-                refresh_mix_height_bounds(&mut mixing_summary, &mix_events_tbl)?;
-                let tip_day = new_tip_meta.time / 86_400;
-                let tip_mix_day_opt = mix_daily_tbl
-                    .get(tip_day)?
-                    .map(|v| decode::<DailyMixStats>(v.value()))
-                    .transpose()?;
-                if let Some(mut tip_mix_day) = tip_mix_day_opt {
-                    tip_mix_day.end_anonymity_set_atoms = mixing_summary.anonymity_set_atoms;
-                    tip_mix_day.end_mixed_ticket_atoms = mixing_summary.mixed_ticket_atoms;
-                    tip_mix_day.end_total_issued_atoms = summary.total_issued_atoms;
-                    mix_daily_tbl.insert(tip_day, encode(&tip_mix_day)?.as_slice())?;
-                }
-                meta_tbl.insert(META_KEY_MIXING_SUMMARY, encode(&mixing_summary)?.as_slice())?;
-                meta_tbl.insert(
-                    META_KEY_MIXING_BACKFILLED,
-                    encode(&target_height)?.as_slice(),
-                )?;
-            } else if mixing_backfilled_height.is_some_and(|bh| bh > target_height) {
-                meta_tbl.remove(META_KEY_MIXING_BACKFILLED)?;
+            refresh_mix_height_bounds(&mut mixing_summary, &mix_events_tbl)?;
+            let tip_mix_day_opt = mix_daily_tbl
+                .get(tip_day)?
+                .map(|v| decode::<DailyMixStats>(v.value()))
+                .transpose()?;
+            if let Some(mut tip_mix_day) = tip_mix_day_opt {
+                tip_mix_day.end_anonymity_set_atoms = mixing_summary.anonymity_set_atoms;
+                tip_mix_day.end_mixed_ticket_atoms = mixing_summary.mixed_ticket_atoms;
+                tip_mix_day.end_total_issued_atoms = summary.total_issued_atoms;
+                mix_daily_tbl.insert(tip_day, encode(&tip_mix_day)?.as_slice())?;
             }
+            meta_tbl.insert(META_KEY_MIXING_SUMMARY, encode(&mixing_summary)?.as_slice())?;
             refresh_swap_height_bounds(&mut swap_summary, &swap_events_tbl)?;
             meta_tbl.insert(META_KEY_SWAP_SUMMARY, encode(&swap_summary)?.as_slice())?;
             summary
@@ -3018,7 +3077,7 @@ impl ChainStore {
         Ok((*self.list_daily_stats_arc()?).clone())
     }
 
-    // ── StakeShuffle / CoinShuffle++ mixing queries & backfill ───────────────
+    // ── StakeShuffle / CoinShuffle++ mixing queries ──────────────────────────
 
     /// Returns the current [`MixingSummary`] (or default zeros if mixing has not been indexed yet).
     pub fn mixing_summary(&self) -> Result<MixingSummary> {
@@ -3028,15 +3087,6 @@ impl ChainStore {
             Some(v) => decode(v.value()),
             None => Ok(MixingSummary::default()),
         }
-    }
-
-    /// Returns the highest block height indexed into the StakeShuffle mixing tables, if any.
-    pub fn mixing_backfilled_height(&self) -> Result<Option<u32>> {
-        let txn = self.db.begin_read()?;
-        let meta = txn.open_table(META)?;
-        meta.get(META_KEY_MIXING_BACKFILLED)?
-            .map(|v| decode(v.value()))
-            .transpose()
     }
 
     /// Lists recent StakeShuffle mixing events (`CoinShuffle++` and `MixedSplit`) in reverse
@@ -3065,10 +3115,6 @@ impl ChainStore {
             .map(|v| decode(v.value()))
             .transpose()?
             .unwrap_or_default();
-        let mix_backfilled: Option<u32> = meta
-            .get(META_KEY_MIXING_BACKFILLED)?
-            .map(|v| decode(v.value()))
-            .transpose()?;
         let mix: MixingSummary = meta
             .get(META_KEY_MIXING_SUMMARY)?
             .map(|v| decode(v.value()))
@@ -3077,7 +3123,6 @@ impl ChainStore {
         let cache_key = (
             summary.indexed_height,
             summary.indexed_hash,
-            mix_backfilled,
             mix.total_mix_txs,
             mix.total_mixed_split_txs,
         );
@@ -3403,318 +3448,114 @@ impl ChainStore {
         Ok(annotations)
     }
 
-    /// Populates the additive StakeShuffle mixing tables (`mixed_utxos`, `mix_events`,
-    /// `mix_daily`, `mix_undo`, and `meta["mixing_summary"]`) for an already-synced database
-    /// without requiring a re-sync. Returns the number of blocks scanned (`0` when already
-    /// up to date or empty).
-    pub fn backfill_mixing(&self) -> Result<u32> {
-        const CHUNK: u32 = 10_000;
-        type MixedOutPointRow = (([u8; 32], u32), (u64, u32, u8));
+    // ── Rich list & wealth distribution queries ──────────────────────────────
 
-        let tip_h = {
-            let txn = self.db.begin_read()?;
-            let meta = txn.open_table(META)?;
-            let summary: ChainSummary = meta
-                .get(META_KEY_SUMMARY)?
-                .map(|v| decode(v.value()))
+    /// Lists up to `limit` richest funded addresses ordered descending by balance (`O(limit)`).
+    pub fn list_rich_addresses(&self, limit: usize) -> Result<Vec<(AddrKey, AddrTotals)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let txn = self.db.begin_read()?;
+        let bal_tbl = txn.open_table(ADDR_BY_BALANCE)?;
+        let sum_tbl = txn.open_table(ADDR_SUMMARY)?;
+        let mut out = Vec::with_capacity(limit.min(512));
+        for item in bal_tbl.iter()?.rev() {
+            let (k, _) = item?;
+            let (_, ak_slice) = k.value();
+            if ak_slice.len() != 21 {
+                continue;
+            }
+            let mut raw = [0u8; 21];
+            raw.copy_from_slice(ak_slice);
+            let totals = sum_tbl
+                .get(ak_slice)?
+                .map(|v| decode::<AddrTotals>(v.value()))
                 .transpose()?
                 .unwrap_or_default();
-            let Some(tip_h) = summary.indexed_height else {
-                return Ok(0);
-            };
-            let backfilled: Option<u32> = meta
-                .get(META_KEY_MIXING_BACKFILLED)?
-                .map(|v| decode(v.value()))
-                .transpose()?;
-            if backfilled == Some(tip_h) {
-                return Ok(0);
-            }
-            tip_h
-        };
-
-        let started = std::time::Instant::now();
-        tracing::info!("backfilling StakeShuffle mixing index across blocks 0..={tip_h}...");
-
-        let mut active_mixed: HashMap<([u8; 32], u32), (u64, u32, u8)> = HashMap::new();
-        let mut mixing_summary = MixingSummary::default();
-        let mut mix_events: Vec<((u32, u32), MixEvent)> = Vec::new();
-        let mut mix_daily: BTreeMap<u32, DailyMixStats> = BTreeMap::new();
-        let mut recent_undos: Vec<(u32, BlockMixUndo)> =
-            Vec::with_capacity(MAX_UNDO_DEPTH as usize + 1);
-        let mut running_issued_atoms = 0u64;
-        let mut prev_pow_subsidy_atoms = 0u64;
-
-        let mut chunk_start = 0u32;
-        while chunk_start <= tip_h {
-            let chunk_end = chunk_start.saturating_add(CHUNK - 1).min(tip_h);
-            let txn = self.db.begin_read()?;
-            let blocks_tbl = txn.open_table(BLOCKS_BY_HEIGHT)?;
-            let tx_loc_tbl = txn.open_table(TX_LOC)?;
-
-            for item in blocks_tbl.range(chunk_start..=chunk_end)? {
-                let (h_guard, meta_guard) = item?;
-                let height = h_guard.value();
-                let meta: BlockMeta = decode(meta_guard.value())?;
-
-                let approved_parent_pow = if height > 1 && meta.approves_parent {
-                    prev_pow_subsidy_atoms
-                } else {
-                    0
-                };
-                let block_issued = approved_parent_pow
-                    .saturating_add(meta.pos_subsidy_atoms)
-                    .saturating_add(meta.treasury_subsidy_atoms);
-                running_issued_atoms = running_issued_atoms.saturating_add(block_issued);
-                prev_pow_subsidy_atoms = meta.pow_subsidy_atoms;
-
-                let keep_undo = height.saturating_add(MAX_UNDO_DEPTH) > tip_h;
-                let mut stake_mix_undo = MixTreeUndo::default();
-                let mut reg_mix_undo = MixTreeUndo::default();
-                let mut block_mix_events: Vec<(u32, MixTxKind, u64, u32)> = Vec::new();
-
-                let needs_regular = !meta.regular_disapproved && meta.regular_tx_count > 1;
-                let needs_stake = !active_mixed.is_empty() && meta.stake_tx_count > 0;
-
-                if height > 0 && (needs_regular || needs_stake) {
-                    let block = self.blobs.read_block(meta.blob)?;
-                    let treasury_active = self.network.is_treasury_active(height);
-
-                    // 1. Stake tree (connected first in Decred consensus order).
-                    if needs_stake {
-                        for (stx_idx_usize, tx) in block.stransactions.iter().enumerate() {
-                            let tx_kind = classify_tx(tx, 1, stx_idx_usize as u32, treasury_active);
-                            if matches!(tx_kind, TxKind::TreasuryBase | TxKind::TreasurySpend) {
-                                continue;
-                            }
-                            let mut non_null_inputs = 0u32;
-                            let mut mixed_inputs = 0u32;
-                            for (vin_usize, inp) in tx.tx_in.iter().enumerate() {
-                                if tx_kind == TxKind::Vote && vin_usize == 0 {
-                                    continue;
-                                }
-                                non_null_inputs = non_null_inputs.saturating_add(1);
-                                let prev_txid = *inp.previous_out_point.hash.as_bytes();
-                                let prev_vout = inp.previous_out_point.index;
-                                if let Some((mval, morig_h, mflags)) =
-                                    active_mixed.remove(&(prev_txid, prev_vout))
-                                {
-                                    mixed_inputs = mixed_inputs.saturating_add(1);
-                                    apply_mix_utxo_remove(&mut mixing_summary, mval, mflags);
-                                    if keep_undo {
-                                        stake_mix_undo
-                                            .spent_mixed
-                                            .push((prev_txid, prev_vout, mval, morig_h, mflags));
-                                    }
-                                }
-                            }
-                            if matches!(tx_kind, TxKind::Ticket | TxKind::Vote | TxKind::Revocation)
-                                && non_null_inputs > 0
-                                && mixed_inputs == non_null_inputs
-                            {
-                                let txid_bytes = *tx.tx_hash().as_bytes();
-                                for (vout_usize, out) in tx.tx_out.iter().enumerate() {
-                                    if dcroxide_txscript::is_unspendable(out.value, &out.pk_script)
-                                    {
-                                        continue;
-                                    }
-                                    let Ok(val_atoms) = u64::try_from(out.value) else {
-                                        continue;
-                                    };
-                                    let is_ticket = tx_kind == TxKind::Ticket
-                                        && AddrKey::from_script(
-                                            out.version,
-                                            &out.pk_script,
-                                            self.network,
-                                        )
-                                        .0 == ScriptKind::TicketSubmission;
-                                    let flags = MIX_UTXO_FLAG_STAKE_TREE
-                                        | if is_ticket { MIX_UTXO_FLAG_TICKET } else { 0 };
-                                    let vout = vout_usize as u32;
-                                    active_mixed
-                                        .insert((txid_bytes, vout), (val_atoms, height, flags));
-                                    apply_mix_utxo_add(&mut mixing_summary, val_atoms, flags);
-                                    if keep_undo {
-                                        stake_mix_undo
-                                            .created_mixed
-                                            .push((txid_bytes, vout, val_atoms, flags));
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // 2. Regular tree (connected second, skipped if disapproved).
-                    if needs_regular {
-                        for (tx_idx_usize, tx) in block.transactions.iter().enumerate().skip(1) {
-                            let tx_index = tx_idx_usize as u32;
-                            if !active_mixed.is_empty() {
-                                for inp in &tx.tx_in {
-                                    let prev_txid = *inp.previous_out_point.hash.as_bytes();
-                                    let prev_vout = inp.previous_out_point.index;
-                                    if let Some((mval, morig_h, mflags)) =
-                                        active_mixed.remove(&(prev_txid, prev_vout))
-                                    {
-                                        apply_mix_utxo_remove(&mut mixing_summary, mval, mflags);
-                                        if keep_undo {
-                                            reg_mix_undo.spent_mixed.push((
-                                                prev_txid, prev_vout, mval, morig_h, mflags,
-                                            ));
-                                        }
-                                    }
-                                }
-                            }
-                            if let Some(info) = classify_mix_tx(tx, block.header.sbits) {
-                                let txid_bytes = *tx.tx_hash().as_bytes();
-                                let mut total_out_atoms = 0u64;
-                                for (vout_usize, out) in tx.tx_out.iter().enumerate() {
-                                    let Ok(val_atoms) = u64::try_from(out.value) else {
-                                        continue;
-                                    };
-                                    total_out_atoms = total_out_atoms.saturating_add(val_atoms);
-                                    if val_atoms == info.denom_atoms
-                                        && !dcroxide_txscript::is_unspendable(
-                                            out.value,
-                                            &out.pk_script,
-                                        )
-                                    {
-                                        let vout = vout_usize as u32;
-                                        active_mixed
-                                            .insert((txid_bytes, vout), (val_atoms, height, 0u8));
-                                        apply_mix_utxo_add(&mut mixing_summary, val_atoms, 0u8);
-                                        if keep_undo {
-                                            reg_mix_undo
-                                                .created_mixed
-                                                .push((txid_bytes, vout, val_atoms, 0u8));
-                                        }
-                                    }
-                                }
-                                let fee_atoms = tx_loc_tbl
-                                    .get(txid_bytes.as_slice())?
-                                    .map(|v| decode::<TxLoc>(v.value()))
-                                    .transpose()?
-                                    .map_or(0, |l| l.fee_atoms);
-                                let ev = MixEvent {
-                                    height,
-                                    tx_index,
-                                    txid: txid_bytes,
-                                    time: block.header.timestamp,
-                                    kind: info.kind,
-                                    denom_atoms: info.denom_atoms,
-                                    mix_count: info.mix_count,
-                                    vin_count: tx.tx_in.len() as u32,
-                                    vout_count: tx.tx_out.len() as u32,
-                                    total_out_atoms,
-                                    fee_atoms,
-                                };
-                                mix_events.push(((height, tx_index), ev));
-                                apply_mix_event_add(
-                                    &mut mixing_summary,
-                                    height,
-                                    info.kind,
-                                    info.denom_atoms,
-                                    info.mix_count,
-                                );
-                                block_mix_events.push((
-                                    tx_index,
-                                    info.kind,
-                                    info.denom_atoms,
-                                    info.mix_count,
-                                ));
-                            }
-                        }
-                    }
-                }
-
-                let day = meta.time / 86_400;
-                let has_mixing = mixing_summary.total_all_mix_txs() > 0;
-                if has_mixing {
-                    let daily = mix_daily.entry(day).or_default();
-                    daily.block_count = daily.block_count.saturating_add(1);
-                    for &(_, kind, denom, cnt) in &block_mix_events {
-                        apply_daily_mix_event_add(daily, kind, denom, cnt);
-                    }
-                    daily.end_anonymity_set_atoms = mixing_summary.anonymity_set_atoms;
-                    daily.end_mixed_ticket_atoms = mixing_summary.mixed_ticket_atoms;
-                    daily.end_total_issued_atoms = running_issued_atoms;
-                }
-                if keep_undo {
-                    reg_mix_undo.mix_events = block_mix_events;
-                    recent_undos.push((
-                        height,
-                        BlockMixUndo {
-                            day,
-                            had_daily_entry: has_mixing,
-                            regular_undo: reg_mix_undo,
-                            stake_undo: stake_mix_undo,
-                        },
-                    ));
-                }
-            }
-
-            if chunk_end < tip_h && (chunk_end + 1).is_multiple_of(100_000) {
-                tracing::info!(
-                    "StakeShuffle mixing backfill progress: {}/{tip_h} blocks ({} mixes, {} splits, {} mixed UTXOs)",
-                    chunk_end + 1,
-                    mixing_summary.total_mix_txs,
-                    mixing_summary.total_mixed_split_txs,
-                    mixing_summary.mixed_utxo_count,
-                );
-            }
-            if chunk_end == tip_h {
+            out.push((AddrKey(raw), totals));
+            if out.len() >= limit {
                 break;
             }
-            chunk_start = chunk_end.saturating_add(1);
         }
+        Ok(out)
+    }
 
-        let mut sorted_mixed: Vec<MixedOutPointRow> = active_mixed.into_iter().collect();
-        sorted_mixed.sort_unstable_by_key(|&(k, _)| k);
+    /// Computes address wealth distribution brackets across all funded addresses (`balance > 0`),
+    /// cached in memory per indexed tip.
+    pub fn wealth_distribution_arc(&self) -> Result<Arc<Vec<WealthBracket>>> {
+        const DCR: u64 = 100_000_000;
+        const TIERS: [(&str, u64, Option<u64>); 7] = [
+            ("< 1 DCR", 1, Some(DCR)),
+            ("1 – 10 DCR", DCR, Some(10 * DCR)),
+            ("10 – 100 DCR", 10 * DCR, Some(100 * DCR)),
+            ("100 – 1,000 DCR", 100 * DCR, Some(1_000 * DCR)),
+            ("1,000 – 10,000 DCR", 1_000 * DCR, Some(10_000 * DCR)),
+            ("10,000 – 100,000 DCR", 10_000 * DCR, Some(100_000 * DCR)),
+            ("≥ 100,000 DCR", 100_000 * DCR, None),
+        ];
 
-        let txn = self.db.begin_write()?;
+        let txn = self.db.begin_read()?;
+        let meta = txn.open_table(META)?;
+        let summary: ChainSummary = meta
+            .get(META_KEY_SUMMARY)?
+            .map(|v| decode(v.value()))
+            .transpose()?
+            .unwrap_or_default();
+        let cache_key = (summary.indexed_height, summary.indexed_hash);
+        if let Ok(guard) = self.wealth_dist_cache.lock()
+            && let Some((cached_key, cached)) = guard.as_ref()
+            && *cached_key == cache_key
         {
-            let mut meta_tbl = txn.open_table(META)?;
-            let mut mixed_utxos_tbl = txn.open_table(MIXED_UTXOS)?;
-            let mut mix_events_tbl = txn.open_table(MIX_EVENTS)?;
-            let mut mix_daily_tbl = txn.open_table(MIX_DAILY)?;
-            let mut mix_undo_tbl = txn.open_table(MIX_UNDO)?;
-
-            while mixed_utxos_tbl.pop_first()?.is_some() {}
-            while mix_events_tbl.pop_first()?.is_some() {}
-            while mix_daily_tbl.pop_first()?.is_some() {}
-            while mix_undo_tbl.pop_first()?.is_some() {}
-
-            let mut scratch = Vec::with_capacity(256);
-            for ((txid, vout), val) in sorted_mixed {
-                mixed_utxos_tbl.insert((txid.as_slice(), vout), val)?;
-            }
-            for (key, ev) in mix_events {
-                mix_events_tbl.insert(key, encode_into(&ev, &mut scratch)?)?;
-            }
-            for (day, stats) in mix_daily {
-                mix_daily_tbl.insert(day, encode_into(&stats, &mut scratch)?)?;
-            }
-            for (h, undo) in recent_undos {
-                mix_undo_tbl.insert(h, encode_into(&undo, &mut scratch)?)?;
-            }
-            meta_tbl.insert(
-                META_KEY_MIXING_SUMMARY,
-                encode_into(&mixing_summary, &mut scratch)?,
-            )?;
-            meta_tbl.insert(META_KEY_MIXING_BACKFILLED, encode(&tip_h)?.as_slice())?;
+            return Ok(Arc::clone(cached));
         }
-        self.sync_blobs_if_dirty()?;
-        txn.commit()?;
-        self.bump_write_gen();
 
-        tracing::info!(
-            "StakeShuffle mixing backfill complete in {:.1}s across {} blocks: {} mixes, {} splits, {} mixed UTXOs ({} DCR anonymity set)",
-            started.elapsed().as_secs_f64(),
-            tip_h.saturating_add(1),
-            mixing_summary.total_mix_txs,
-            mixing_summary.total_mixed_split_txs,
-            mixing_summary.mixed_utxo_count,
-            mixing_summary.anonymity_set_atoms / 100_000_000,
-        );
-        Ok(tip_h.saturating_add(1))
+        let mut brackets: Vec<WealthBracket> = TIERS
+            .iter()
+            .map(|&(label, min_atoms, max_atoms)| WealthBracket {
+                label: label.to_string(),
+                min_atoms,
+                max_atoms,
+                address_count: 0,
+                balance_atoms: 0,
+            })
+            .collect();
+
+        let bal_tbl = txn.open_table(ADDR_BY_BALANCE)?;
+        for item in bal_tbl.iter()? {
+            let (k, _) = item?;
+            let (bal, _) = k.value();
+            if bal == 0 {
+                continue;
+            }
+            let idx = if bal < DCR {
+                0
+            } else if bal < 10 * DCR {
+                1
+            } else if bal < 100 * DCR {
+                2
+            } else if bal < 1_000 * DCR {
+                3
+            } else if bal < 10_000 * DCR {
+                4
+            } else if bal < 100_000 * DCR {
+                5
+            } else {
+                6
+            };
+            brackets[idx].address_count = brackets[idx].address_count.saturating_add(1);
+            brackets[idx].balance_atoms = brackets[idx].balance_atoms.saturating_add(bal);
+        }
+
+        let arc = Arc::new(brackets);
+        if let Ok(mut guard) = self.wealth_dist_cache.lock() {
+            *guard = Some((cache_key, Arc::clone(&arc)));
+        }
+        Ok(arc)
+    }
+
+    /// Computes address wealth distribution brackets across all funded addresses.
+    pub fn wealth_distribution(&self) -> Result<Vec<WealthBracket>> {
+        Ok((*self.wealth_distribution_arc()?).clone())
     }
 
     #[cfg(test)]
@@ -3825,6 +3666,19 @@ impl ChainStore {
                 rows.push((k.value().to_vec(), v.value().to_vec()));
             }
             out.insert("addr_summary", rows);
+        }
+        {
+            let tbl = txn.open_table(ADDR_BY_BALANCE)?;
+            let mut rows = Vec::new();
+            for item in tbl.iter()? {
+                let (k, _) = item?;
+                let (bal, ak) = k.value();
+                let mut kb = Vec::with_capacity(8 + ak.len());
+                kb.extend_from_slice(&bal.to_be_bytes());
+                kb.extend_from_slice(ak);
+                rows.push((kb, Vec::new()));
+            }
+            out.insert("addr_by_balance", rows);
         }
         {
             let tbl = txn.open_table(ADDR_TXS)?;
@@ -4012,26 +3866,6 @@ impl ChainStore {
         }
 
         Ok(out)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn debug_clear_mixing_tables(&self) -> Result<()> {
-        let txn = self.db.begin_write()?;
-        {
-            let mut meta_tbl = txn.open_table(META)?;
-            let mut mixed_utxos_tbl = txn.open_table(MIXED_UTXOS)?;
-            let mut mix_events_tbl = txn.open_table(MIX_EVENTS)?;
-            let mut mix_daily_tbl = txn.open_table(MIX_DAILY)?;
-            let mut mix_undo_tbl = txn.open_table(MIX_UNDO)?;
-            meta_tbl.remove(META_KEY_MIXING_SUMMARY)?;
-            meta_tbl.remove(META_KEY_MIXING_BACKFILLED)?;
-            while mixed_utxos_tbl.pop_first()?.is_some() {}
-            while mix_events_tbl.pop_first()?.is_some() {}
-            while mix_daily_tbl.pop_first()?.is_some() {}
-            while mix_undo_tbl.pop_first()?.is_some() {}
-        }
-        txn.commit()?;
-        Ok(())
     }
 }
 
@@ -4338,6 +4172,7 @@ impl BatchOverlay {
         utxos_tbl: &mut Table<OutPointKey<'_>, &[u8]>,
         spent_by_tbl: &mut Table<OutPointKey<'_>, OutPointKey<'_>>,
         addr_summary_tbl: &mut Table<&[u8], &[u8]>,
+        addr_by_balance_tbl: &mut Table<(u64, &[u8]), ()>,
         addr_txs_tbl: &mut Table<(&[u8], u32, u8, u32), i64>,
         addr_utxos_tbl: &mut Table<(&[u8], &[u8], u32), u64>,
         treasury_events_tbl: &mut Table<(u32, u32), &[u8]>,
@@ -4414,13 +4249,18 @@ impl BatchOverlay {
                 EntryState::Absent | EntryState::Clean(_) => {}
             }
         }
+        let mut bal_removals: Vec<(u64, AddrKey)> = Vec::new();
+        let mut bal_inserts: Vec<(u64, AddrKey)> = Vec::new();
         for (ak, muts) in self.addr_mutations {
             let initial = addr_summary_tbl
                 .get(ak.as_bytes().as_slice())?
                 .map(|v| decode::<AddrTotals>(v.value()))
                 .transpose()?;
+            let old_bal = initial.map_or(0, |t| t.balance_atoms);
             let had_initial = initial.is_some();
-            match muts.apply(initial) {
+            let next = muts.apply(initial);
+            let new_bal = next.map_or(0, |t| t.balance_atoms);
+            match next {
                 Some(totals) => {
                     addr_summary_tbl.insert(
                         ak.as_bytes().as_slice(),
@@ -4433,6 +4273,26 @@ impl BatchOverlay {
                     }
                 }
             }
+            if old_bal != new_bal {
+                if old_bal > 0 {
+                    bal_removals.push((old_bal, ak));
+                }
+                if new_bal > 0 {
+                    bal_inserts.push((new_bal, ak));
+                }
+            }
+        }
+        if bal_removals.len() > 1 {
+            bal_removals.sort_unstable();
+        }
+        for (bal, ak) in bal_removals {
+            addr_by_balance_tbl.remove((bal, ak.as_bytes().as_slice()))?;
+        }
+        if bal_inserts.len() > 1 {
+            bal_inserts.sort_unstable();
+        }
+        for (bal, ak) in bal_inserts {
+            addr_by_balance_tbl.insert((bal, ak.as_bytes().as_slice()), ())?;
         }
         for ((ak, h, tree, idx), state) in self.addr_txs.entries {
             match state {
@@ -4704,6 +4564,10 @@ fn connect_regular_tree(
     let mut non_cb_out_atoms = 0u64;
     let mut regular_fees_atoms = 0u64;
     let mut coinbase_out_atoms = 0u64;
+    let mut staked_created_atoms = 0u64;
+    let mut staked_spent_atoms = 0u64;
+    let mut staked_created_count = 0u32;
+    let mut staked_spent_count = 0u32;
 
     for ((tx_idx_usize, tx), &txid_bytes) in block.transactions.iter().enumerate().zip(txids) {
         let tx_index = tx_idx_usize as u32;
@@ -4803,6 +4667,10 @@ fn connect_regular_tree(
                             amount_atoms: utxo.value_atoms,
                         });
                     }
+                    if utxo.script_kind == ScriptKind::TicketSubmission {
+                        staked_spent_atoms = staked_spent_atoms.saturating_add(utxo.value_atoms);
+                        staked_spent_count = staked_spent_count.saturating_add(1);
+                    }
                     spent_utxos.push((prev_txid, prev_vout, utxo));
                     if let Some((ref mut mix_sum, has_db_mixed)) = mixing_ctx
                         && let Some((mval, morig_h, mflags)) = overlay
@@ -4875,6 +4743,10 @@ fn connect_regular_tree(
 
             if is_spendable {
                 created_utxos.push((txid_bytes, vout, addr_key));
+                if script_kind == ScriptKind::TicketSubmission {
+                    staked_created_atoms = staked_created_atoms.saturating_add(val_atoms);
+                    staked_created_count = staked_created_count.saturating_add(1);
+                }
                 let utxo = UtxoEntry {
                     value_atoms: val_atoms,
                     height,
@@ -5015,6 +4887,13 @@ fn connect_regular_tree(
         tx_count: block.transactions.len() as u32,
         total_fees_atoms: regular_fees_atoms,
         issued_atoms: 0,
+        pow_issued_atoms: 0,
+        pos_issued_atoms: 0,
+        treasury_issued_atoms: 0,
+        staked_created_atoms,
+        staked_spent_atoms,
+        staked_created_count,
+        staked_spent_count,
         created_txids,
         created_utxos,
         spent_utxos,
@@ -5067,6 +4946,10 @@ fn connect_stake_tree(
     let mut revocations = 0u32;
     let mut votes_cast = Vec::new();
     let mut treasury_event_indices = Vec::new();
+    let mut staked_created_atoms = 0u64;
+    let mut staked_spent_atoms = 0u64;
+    let mut staked_created_count = 0u32;
+    let mut staked_spent_count = 0u32;
 
     for ((tx_idx_usize, tx), &txid_bytes) in block.stransactions.iter().enumerate().zip(txids) {
         let tx_index = tx_idx_usize as u32;
@@ -5170,6 +5053,10 @@ fn connect_stake_tree(
                         entry.spent_utxos = entry.spent_utxos.saturating_add(1);
                         *tx_addr_net.entry(ak).or_insert(0) -= utxo.value_atoms as i64;
                     }
+                    if utxo.script_kind == ScriptKind::TicketSubmission {
+                        staked_spent_atoms = staked_spent_atoms.saturating_add(utxo.value_atoms);
+                        staked_spent_count = staked_spent_count.saturating_add(1);
+                    }
                     spent_utxos.push((prev_txid, prev_vout, utxo));
                     non_null_inputs = non_null_inputs.saturating_add(1);
                     if let Some((ref mut mix_sum, has_db_mixed)) = mixing_ctx
@@ -5244,6 +5131,10 @@ fn connect_stake_tree(
                 AddrKey::from_script(out.version, &out.pk_script, network);
 
             if is_spendable {
+                if script_kind == ScriptKind::TicketSubmission {
+                    staked_created_atoms = staked_created_atoms.saturating_add(val_atoms);
+                    staked_created_count = staked_created_count.saturating_add(1);
+                }
                 let utxo = UtxoEntry {
                     value_atoms: val_atoms,
                     height,
@@ -5392,6 +5283,13 @@ fn connect_stake_tree(
         tx_count: block.stransactions.len() as u32,
         total_fees_atoms: stake_fees_atoms,
         issued_atoms: pos_subsidy_atoms.saturating_add(treasury_subsidy_atoms),
+        pow_issued_atoms: 0,
+        pos_issued_atoms: pos_subsidy_atoms,
+        treasury_issued_atoms: treasury_subsidy_atoms,
+        staked_created_atoms,
+        staked_spent_atoms,
+        staked_created_count,
+        staked_spent_count,
         created_txids,
         created_utxos,
         spent_utxos,
@@ -6136,6 +6034,7 @@ mod sbss_tests {
                         let mut utxos_tbl = txn.open_table(UTXOS).unwrap();
                         let mut spent_by_tbl = txn.open_table(SPENT_BY).unwrap();
                         let mut addr_summary_tbl = txn.open_table(ADDR_SUMMARY).unwrap();
+                        let mut addr_by_balance_tbl = txn.open_table(ADDR_BY_BALANCE).unwrap();
                         let mut addr_txs_tbl = txn.open_table(ADDR_TXS).unwrap();
                         let mut addr_utxos_tbl = txn.open_table(ADDR_UTXOS).unwrap();
                         let mut treasury_events_tbl = txn.open_table(TREASURY_EVENTS).unwrap();
@@ -6199,6 +6098,7 @@ mod sbss_tests {
                                 &mut utxos_tbl,
                                 &mut spent_by_tbl,
                                 &mut addr_summary_tbl,
+                                &mut addr_by_balance_tbl,
                                 &mut addr_txs_tbl,
                                 &mut addr_utxos_tbl,
                                 &mut treasury_events_tbl,
@@ -6239,6 +6139,7 @@ mod sbss_tests {
                         let mut utxos_tbl = txn.open_table(UTXOS).unwrap();
                         let mut spent_by_tbl = txn.open_table(SPENT_BY).unwrap();
                         let mut addr_summary_tbl = txn.open_table(ADDR_SUMMARY).unwrap();
+                        let mut addr_by_balance_tbl = txn.open_table(ADDR_BY_BALANCE).unwrap();
                         let mut addr_txs_tbl = txn.open_table(ADDR_TXS).unwrap();
                         let mut addr_utxos_tbl = txn.open_table(ADDR_UTXOS).unwrap();
                         let mut treasury_events_tbl = txn.open_table(TREASURY_EVENTS).unwrap();
@@ -6302,6 +6203,7 @@ mod sbss_tests {
                                 &mut utxos_tbl,
                                 &mut spent_by_tbl,
                                 &mut addr_summary_tbl,
+                                &mut addr_by_balance_tbl,
                                 &mut addr_txs_tbl,
                                 &mut addr_utxos_tbl,
                                 &mut treasury_events_tbl,
@@ -6335,6 +6237,7 @@ mod sbss_tests {
                     let mut utxos_tbl = txn.open_table(UTXOS).unwrap();
                     let mut spent_by_tbl = txn.open_table(SPENT_BY).unwrap();
                     let mut addr_summary_tbl = txn.open_table(ADDR_SUMMARY).unwrap();
+                    let mut addr_by_balance_tbl = txn.open_table(ADDR_BY_BALANCE).unwrap();
                     let mut addr_txs_tbl = txn.open_table(ADDR_TXS).unwrap();
                     let mut addr_utxos_tbl = txn.open_table(ADDR_UTXOS).unwrap();
                     let mut treasury_events_tbl = txn.open_table(TREASURY_EVENTS).unwrap();
@@ -6453,6 +6356,7 @@ mod sbss_tests {
                             &mut utxos_tbl,
                             &mut spent_by_tbl,
                             &mut addr_summary_tbl,
+                            &mut addr_by_balance_tbl,
                             &mut addr_txs_tbl,
                             &mut addr_utxos_tbl,
                             &mut treasury_events_tbl,
@@ -6502,6 +6406,7 @@ mod sbss_tests {
                     let mut utxos_tbl = txn.open_table(UTXOS).unwrap();
                     let mut spent_by_tbl = txn.open_table(SPENT_BY).unwrap();
                     let mut addr_summary_tbl = txn.open_table(ADDR_SUMMARY).unwrap();
+                    let mut addr_by_balance_tbl = txn.open_table(ADDR_BY_BALANCE).unwrap();
                     let mut addr_txs_tbl = txn.open_table(ADDR_TXS).unwrap();
                     let mut addr_utxos_tbl = txn.open_table(ADDR_UTXOS).unwrap();
                     let mut treasury_events_tbl = txn.open_table(TREASURY_EVENTS).unwrap();
@@ -6531,6 +6436,7 @@ mod sbss_tests {
                             &mut utxos_tbl,
                             &mut spent_by_tbl,
                             &mut addr_summary_tbl,
+                            &mut addr_by_balance_tbl,
                             &mut addr_txs_tbl,
                             &mut addr_utxos_tbl,
                             &mut treasury_events_tbl,
@@ -6568,6 +6474,7 @@ mod sbss_tests {
                     let mut utxos_tbl = txn.open_table(UTXOS).unwrap();
                     let mut spent_by_tbl = txn.open_table(SPENT_BY).unwrap();
                     let mut addr_summary_tbl = txn.open_table(ADDR_SUMMARY).unwrap();
+                    let mut addr_by_balance_tbl = txn.open_table(ADDR_BY_BALANCE).unwrap();
                     let mut addr_txs_tbl = txn.open_table(ADDR_TXS).unwrap();
                     let mut addr_utxos_tbl = txn.open_table(ADDR_UTXOS).unwrap();
                     let mut treasury_events_tbl = txn.open_table(TREASURY_EVENTS).unwrap();
@@ -6597,6 +6504,7 @@ mod sbss_tests {
                             &mut utxos_tbl,
                             &mut spent_by_tbl,
                             &mut addr_summary_tbl,
+                            &mut addr_by_balance_tbl,
                             &mut addr_txs_tbl,
                             &mut addr_utxos_tbl,
                             &mut treasury_events_tbl,
@@ -6711,6 +6619,7 @@ mod sbss_tests {
                     created_utxos: vec![(sbss_txid, 0, Some(ak))],
                     spent_utxos: Vec::new(),
                     addr_deltas: vec![(ak, sbss_val, 0, vec![(0, 0)])],
+                    ..TreeUndo::default()
                 },
                 stake_undo: TreeUndo {
                     tx_count: 1,
@@ -6731,6 +6640,7 @@ mod sbss_tests {
                         },
                     )],
                     addr_deltas: vec![(ak, 0, sbss_val, vec![(1, 0)])],
+                    ..TreeUndo::default()
                 },
                 votes_cast: Vec::new(),
                 treasury_event_indices: Vec::new(),

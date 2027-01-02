@@ -424,6 +424,7 @@ wireJsonForm('tool-verify-form', 'tool-verify-out', '/api/v1/tools/verify-messag
     { title: 'Treasury', subtitle: 'Decentralized treasury balance, TSpend & TAdd', href: '/treasury', group: 'Pages', chip: 'Page', chord: 't', keywords: 'tspend tadd budget' },
     { title: 'Governance', subtitle: 'On-chain consensus vote agendas & progress', href: '/governance', group: 'Pages', chip: 'Page', chord: 'v', keywords: 'agendas voting' },
     { title: 'Charts', subtitle: 'Historical supply, fees, staking & privacy charts', href: '/charts', group: 'Pages', chip: 'Page', chord: 'c', keywords: 'graphs metrics' },
+    { title: 'Rich List', subtitle: 'Top funded Decred addresses & wealth distribution tiers', href: '/richlist', group: 'Pages', chip: 'Page', chord: 'r', keywords: 'top addresses balance distribution whales' },
     { title: 'World Map', subtitle: 'Global clearnet & Tor P2P node distribution', href: '/map', group: 'Network', chip: 'Map', chord: 'w', keywords: 'geo peers globe' },
     { title: 'Nodes', subtitle: 'Searchable directory of reachable P2P nodes', href: '/map/nodes', group: 'Network', chip: 'Nodes', chord: 'n', keywords: 'peers onion tor' },
     { title: 'Tools — Decode / Broadcast / Verify', subtitle: 'Decode raw tx hex, broadcast to P2P & verify message', href: '/tools', group: 'Tools & Actions', chip: 'Tools', keywords: 'rawtx broadcast verify message signature' },

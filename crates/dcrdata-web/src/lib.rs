@@ -79,6 +79,7 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
         .route("/map/nodes", get(pages::map_nodes_page))
         .route("/map/node/{key}", get(pages::map_node_detail))
         .route("/charts", get(pages::charts_page))
+        .route("/richlist", get(pages::richlist_page))
         .route("/tools", get(pages::tools_page))
         .route("/api", get(pages::api_docs_page))
         .route("/search", get(pages::search))
@@ -97,6 +98,7 @@ pub fn build_router_with_config(state: AppState, rate_limit: RateLimitConfig) ->
         .route("/api/v1/treasury", get(api::api_treasury))
         .route("/api/v1/agendas", get(api::api_agendas))
         .route("/api/v1/charts", get(api::api_charts))
+        .route("/api/v1/richlist", get(api::api_richlist))
         .route("/api/v1/map/summary", get(api::api_map_summary))
         .route("/api/v1/map/nodes", get(api::api_map_nodes))
         .route(
@@ -296,6 +298,7 @@ mod tests {
             "/map",
             "/map/nodes",
             "/charts",
+            "/richlist",
             "/tools",
             "/api",
             "/api/v1",
@@ -310,6 +313,7 @@ mod tests {
             "/api/v1/treasury",
             "/api/v1/agendas",
             "/api/v1/charts",
+            "/api/v1/richlist",
             "/api/v1/map/summary",
             "/api/v1/map/nodes",
             "/public/css/main.css",
@@ -5335,7 +5339,8 @@ assert.equal(brandEl.title, 'explorer.testnet.decredcommunity.org');
 
         let api_docs_html = String::from_utf8(
             axum::body::to_bytes(
-                app.oneshot(Request::builder().uri("/api").body(Body::empty()).unwrap())
+                app.clone()
+                    .oneshot(Request::builder().uri("/api").body(Body::empty()).unwrap())
                     .await
                     .unwrap()
                     .into_body(),
@@ -5347,5 +5352,51 @@ assert.equal(brandEl.title, 'explorer.testnet.decredcommunity.org');
         )
         .unwrap();
         assert!(api_docs_html.contains("/api/v1/swaps"));
+        assert!(api_docs_html.contains("/api/v1/richlist"));
+
+        // 6. /richlist HTML and /api/v1/richlist JSON reflect live funded addresses and UTXOs.
+        let rl_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(
+                app.clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/api/v1/richlist?limit=10")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(rl_json["funded_address_count"].as_u64().unwrap() >= 2);
+        assert!(rl_json["live_utxo_count"].as_u64().unwrap() >= 2);
+        assert_eq!(rl_json["distribution"].as_array().unwrap().len(), 7);
+        assert!(rl_json["richlist"].as_array().unwrap().len() >= 2);
+
+        let rl_html = String::from_utf8(
+            axum::body::to_bytes(
+                app.oneshot(
+                    Request::builder()
+                        .uri("/richlist")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap()
+            .to_vec(),
+        )
+        .unwrap();
+        assert!(rl_html.contains("Rich List &amp; Wealth Distribution"));
+        assert!(rl_html.contains("Balance Distribution"));
     }
 }

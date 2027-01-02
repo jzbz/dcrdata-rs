@@ -21,8 +21,9 @@ pub use types::{
     MixTxInfo, MixTxKind, MixingSummary, ParsedSwapSpend, PowEra, ResolvedAddrUtxo,
     SOLO_TICKET_MIX_FEE, ScriptKind, SwapDirection, SwapEvent, SwapStatus, SwapSummary,
     SwapUndoEvent, TreasuryEvent, TreasuryEventKind, TreeUndo, TxKind, TxLoc, TxSwapAnnotation,
-    TxSwapRole, UtxoEntry, classify_mix_tx, classify_standalone_tx, classify_tx, cspp_denom_index,
-    extract_swap_from_sig_script, infer_dex_swap_direction, is_mix_tx, is_mixed_split_tx,
+    TxSwapRole, UtxoEntry, WealthBracket, classify_mix_tx, classify_standalone_tx, classify_tx,
+    cspp_denom_index, extract_swap_from_sig_script, infer_dex_swap_direction, is_mix_tx,
+    is_mixed_split_tx,
 };
 
 use std::path::Path;
@@ -1861,16 +1862,6 @@ mod tests {
         assert_eq!(store.list_mix_events(10).unwrap().len(), 2);
         assert_eq!(store.list_daily_mix_stats().unwrap().len(), 2);
 
-        // Verify backfill_mixing() on cleared mixing tables reproduces live state byte-for-byte.
-        let dump_live = store.debug_dump_all_tables().unwrap();
-        store.debug_clear_mixing_tables().unwrap();
-        assert_eq!(store.mixing_summary().unwrap(), MixingSummary::default());
-        assert_eq!(store.mixing_backfilled_height().unwrap(), None);
-        assert_eq!(store.backfill_mixing().unwrap(), 7);
-        assert_eq!(store.backfill_mixing().unwrap(), 0);
-        assert_eq!(store.mixing_backfilled_height().unwrap(), Some(6));
-        assert_eq!(store.debug_dump_all_tables().unwrap(), dump_live);
-
         // Roll back Block 6 -> Block 5's disapproved regular mix is restored!
         store.rollback_to_height(5).unwrap();
         let m5_restored = store.mixing_summary().unwrap();
@@ -1885,7 +1876,6 @@ mod tests {
             store.list_daily_mix_stats().unwrap(),
             [] as [(u32, DailyMixStats); 0]
         );
-        assert_eq!(store.mixing_backfilled_height().unwrap(), Some(1));
     }
 
     #[test]
@@ -2137,7 +2127,7 @@ mod tests {
         let orphan_seg = dir.path().join("blocks").join("blk00001.dat");
         std::fs::write(&orphan_seg, b"keep me").unwrap();
 
-        let (summary, _, _, _) = ChainStore::read_status_read_only(dir.path()).unwrap();
+        let (summary, _, _) = ChainStore::read_status_read_only(dir.path()).unwrap();
         assert_eq!(summary.indexed_height, Some(1));
         assert!(
             !spv_path.exists(),
@@ -2917,7 +2907,188 @@ mod tests {
 
         // Read-only status reports the same swap summary as live queries.
         drop(store_batch);
-        let (_, _, _, ro_swaps) = ChainStore::read_status_read_only(dir_batch.path()).unwrap();
+        let (_, _, ro_swaps) = ChainStore::read_status_read_only(dir_batch.path()).unwrap();
         assert_eq!(ro_swaps, s4);
+    }
+
+    #[test]
+    fn staked_supply_rich_list_wealth_distribution_and_daily_gauges_survive_rollback() {
+        let net = DcrNetwork::Simnet;
+        let genesis = net.params().genesis_block.clone();
+        let alice = [0x11; 20];
+        let bob = [0x22; 20];
+        let carol = [0x33; 20];
+        let ak_alice = AddrKey::from_p2pkh_ecdsa(alice);
+        let ak_bob = AddrKey::from_p2pkh_ecdsa(bob);
+        let ak_carol = AddrKey::from_p2pkh_ecdsa(carol);
+
+        let dir_single = tempdir().unwrap();
+        let dir_batch = tempdir().unwrap();
+        let store = ChainStore::open(dir_single.path(), net, 16 * 1024 * 1024).unwrap();
+        let store_batch = ChainStore::open(dir_batch.path(), net, 16 * 1024 * 1024).unwrap();
+
+        let t1: u32 = 1_700_000_000;
+        let t2: u32 = 1_700_000_300;
+        let t3: u32 = 1_700_086_400; // Day 2
+
+        // Block 1: Alice receives 1,500 DCR coinbase.
+        let cb1 = make_coinbase(1, p2pkh_script(alice), 1500_0000_0000);
+        let cb1_id = cb1.tx_hash();
+        let blk1 = make_block(&genesis, 1, t1, 0x0001, vec![cb1], vec![]);
+
+        // Block 2 (Day 1): Alice buys a 100 DCR ticket from cb1:1 (1,399.99 DCR change)
+        // and sends 500 DCR to Bob + 50 DCR to Carol + 849.98 DCR change to self.
+        let ticket_price = 100_0000_0000i64;
+        let sstx = make_sstx(cb1_id, 1, 1500_0000_0000, ticket_price, 1_000_000, alice);
+        let sstx_id = sstx.tx_hash();
+        let pay_tx = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: sstx_id,
+                    index: 2,
+                    tree: TX_TREE_STAKE,
+                },
+                sequence: u32::MAX,
+                value_in: 1399_9900_0000,
+                block_height: 2,
+                block_index: 0,
+                signature_script: vec![OP_0],
+            }],
+            tx_out: vec![
+                TxOut {
+                    value: 500_0000_0000,
+                    version: 0,
+                    pk_script: p2pkh_script(bob),
+                },
+                TxOut {
+                    value: 50_0000_0000,
+                    version: 0,
+                    pk_script: p2pkh_script(carol),
+                },
+                TxOut {
+                    value: 849_9800_0000,
+                    version: 0,
+                    pk_script: p2pkh_script(alice),
+                },
+            ],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let tbase2 = make_treasury_base(2, 20_0000_0000);
+        let cb2 = make_coinbase(2, p2pkh_script(alice), 10_0000_0000);
+        let blk2 = make_block(&blk1, 2, t2, 0x0001, vec![cb2, pay_tx], vec![tbase2, sstx]);
+
+        // Block 3 (Day 2): SSGen votes on Alice's 100 DCR ticket (unlocks 100 DCR staked + 2 DCR reward),
+        // Bob spends his entire 500 DCR to Carol -> Bob balance drops to 0 (removed from addr_by_balance!).
+        let vote3 = make_ssgen(
+            blk2.block_hash(),
+            2,
+            sstx_id,
+            ticket_price,
+            2_0000_0000,
+            0x0001,
+            11,
+            alice,
+        );
+        let pay_tx_id = blk2.transactions[1].tx_hash();
+        let bob_drain = MsgTx {
+            ser_type: TxSerializeType::Full,
+            version: 1,
+            tx_in: vec![TxIn {
+                previous_out_point: OutPoint {
+                    hash: pay_tx_id,
+                    index: 0,
+                    tree: TX_TREE_REGULAR,
+                },
+                sequence: u32::MAX,
+                value_in: 500_0000_0000,
+                block_height: 2,
+                block_index: 1,
+                signature_script: vec![OP_0],
+            }],
+            tx_out: vec![TxOut {
+                value: 499_9900_0000,
+                version: 0,
+                pk_script: p2pkh_script(carol),
+            }],
+            lock_time: 0,
+            expiry: 0,
+        };
+        let cb3 = make_coinbase(3, p2pkh_script(alice), 10_0000_0000);
+        let blk3 = make_block(&blk2, 3, t3, 0x0001, vec![cb3, bob_drain], vec![vote3]);
+
+        store.connect_blocks_batch(&[(0, &genesis)]).unwrap();
+        store.connect_blocks_batch(&[(1, &blk1)]).unwrap();
+        store.connect_blocks_batch(&[(2, &blk2)]).unwrap();
+
+        let s2 = store.chain_summary().unwrap();
+        assert_eq!(s2.staked_atoms, 100_0000_0000);
+        assert_eq!(s2.live_ticket_count, 1);
+        assert_eq!(s2.funded_address_count, 3);
+        assert_eq!(s2.live_utxo_count, 5); // sstx:0, cb2:1, pay:0(bob), pay:1(carol), pay:2(alice)
+        let rich2 = store.list_rich_addresses(10).unwrap();
+        assert_eq!(rich2.len(), 3);
+        assert_eq!(rich2[0].0, ak_alice);
+        assert_eq!(rich2[0].1.balance_atoms, 959_9800_0000); // 100 sstx + 10 cb2 + 849.98 change
+        assert_eq!(rich2[1].0, ak_bob);
+        assert_eq!(rich2[1].1.balance_atoms, 500_0000_0000);
+        assert_eq!(rich2[2].0, ak_carol);
+        assert_eq!(rich2[2].1.balance_atoms, 50_0000_0000);
+
+        let dist2 = store.wealth_distribution().unwrap();
+        // Carol (50 DCR) in tier 2 ("10 – 100 DCR"); Alice (959.98 DCR) + Bob (500 DCR) in tier 3 ("100 – 1,000 DCR").
+        assert_eq!(dist2[2].address_count, 1);
+        assert_eq!(dist2[2].balance_atoms, 50_0000_0000);
+        assert_eq!(dist2[3].address_count, 2);
+        assert_eq!(dist2[3].balance_atoms, 1459_9800_0000);
+
+        let day1 = t1 / 86_400;
+        let day2 = t3 / 86_400;
+        let daily2 = store.list_daily_stats().unwrap();
+        assert_eq!(daily2.len(), 2); // genesis day + day1
+        let d1_at_2 = daily2.iter().find(|(d, _)| *d == day1).unwrap().1;
+        // blk2 approves blk1's cb1 (1500 DCR); blk2's own cb2 is credited when blk3 approves it.
+        assert_eq!(d1_at_2.pow_subsidy_atoms, 1500_0000_0000);
+        assert_eq!(d1_at_2.treasury_subsidy_atoms, 20_0000_0000);
+        assert_eq!(d1_at_2.end_staked_atoms, 100_0000_0000);
+        assert_eq!(d1_at_2.end_treasury_balance_atoms, 20_0000_0000);
+
+        // Connect Block 3: ticket voted (staked_atoms -> 0), Bob drained to 0 -> only 2 funded addrs!
+        store.connect_blocks_batch(&[(3, &blk3)]).unwrap();
+        let s3 = store.chain_summary().unwrap();
+        assert_eq!(s3.staked_atoms, 0);
+        assert_eq!(s3.live_ticket_count, 0);
+        assert_eq!(s3.funded_address_count, 2);
+        let rich3 = store.list_rich_addresses(10).unwrap();
+        assert_eq!(rich3.len(), 2);
+        assert_eq!(rich3[0].0, ak_alice);
+        assert_eq!(rich3[1].0, ak_carol);
+        assert_eq!(rich3[1].1.balance_atoms, 549_9900_0000);
+
+        let daily3 = store.list_daily_stats().unwrap();
+        assert_eq!(daily3.len(), 3); // genesis day + day1 + day2
+        let d2_at_3 = daily3.iter().find(|(d, _)| *d == day2).unwrap().1;
+        // blk3 approves blk2's cb2 (10 DCR PoW subsidy from coinbase value_in); vote3 = 2 DCR PoS subsidy.
+        assert_eq!(d2_at_3.pow_subsidy_atoms, 10_0000_0000);
+        assert_eq!(d2_at_3.pos_subsidy_atoms, 2_0000_0000);
+        assert_eq!(d2_at_3.end_staked_atoms, 0);
+        assert_eq!(d2_at_3.end_treasury_balance_atoms, 20_0000_0000);
+
+        // Batch-connect parity across all tables including addr_by_balance!
+        store_batch
+            .connect_blocks_batch(&[(0, &genesis), (1, &blk1), (2, &blk2), (3, &blk3)])
+            .unwrap();
+        assert_eq!(
+            store_batch.debug_dump_all_tables().unwrap(),
+            store.debug_dump_all_tables().unwrap()
+        );
+
+        // Rollback to Block 2 restores staked_atoms, Bob's funded entry, rich list, and daily gauges!
+        store.rollback_to_height(2).unwrap();
+        assert_eq!(store.chain_summary().unwrap(), s2);
+        assert_eq!(store.list_rich_addresses(10).unwrap(), rich2);
+        assert_eq!(store.list_daily_stats().unwrap(), daily2);
     }
 }

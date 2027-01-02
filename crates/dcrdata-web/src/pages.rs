@@ -1388,6 +1388,11 @@ fn parse_addr_cursor(s: &str) -> Option<(u32, u8, u32)> {
 #[template(path = "staking.html")]
 struct StakingTemplate {
     chrome: Chrome,
+    staked_dcr: String,
+    staked_usd: Option<String>,
+    staked_percent: String,
+    staked_bar_pct: String,
+    live_ticket_count: String,
     ticket_price_dcr: String,
     ticket_price_usd: Option<String>,
     ticket_price_btc: Option<String>,
@@ -1421,9 +1426,11 @@ pub async fn staking_page(State(state): State<AppState>) -> Response {
     }
 
     let price_snap = state.live_price();
-    let ticket_price_usd = price_snap
-        .as_deref()
-        .and_then(PriceSnapshot::dcr_usd_price)
+    let dcr_usd = price_snap.as_deref().and_then(PriceSnapshot::dcr_usd_price);
+    let staked_usd = dcr_usd
+        .and_then(|u| (summary.staked_atoms > 0).then(|| fmt_atoms_usd(summary.staked_atoms, u)));
+    let staked_pct = summary.staked_percent();
+    let ticket_price_usd = dcr_usd
         .and_then(|u| (summary.current_sbits > 0).then(|| fmt_atoms_usd(summary.current_sbits, u)));
     let ticket_price_btc = price_snap
         .as_deref()
@@ -1432,6 +1439,11 @@ pub async fn staking_page(State(state): State<AppState>) -> Response {
 
     render_html(&StakingTemplate {
         chrome: state.chrome("Staking & Tickets", "staking"),
+        staked_dcr: fmt_dcr_short(summary.staked_atoms),
+        staked_usd,
+        staked_percent: fmt_float(staked_pct, 1),
+        staked_bar_pct: format!("{:.1}", staked_pct.clamp(0.0, 100.0)),
+        live_ticket_count: fmt_int(summary.live_ticket_count),
         ticket_price_dcr: fmt_dcr(summary.current_sbits),
         ticket_price_usd,
         ticket_price_btc,
@@ -2227,10 +2239,11 @@ struct ChartsTemplate {
 #[allow(clippy::cast_precision_loss)]
 pub async fn charts_page(State(state): State<AppState>) -> Response {
     let store = Arc::clone(&state.store);
-    let (daily, daily_mix) = tokio::task::spawn_blocking(move || {
+    let (daily, daily_mix, daily_swaps) = tokio::task::spawn_blocking(move || {
         let daily = store.list_daily_stats_arc().unwrap_or_default();
         let daily_mix = store.list_daily_mix_stats_arc().unwrap_or_default();
-        (daily, daily_mix)
+        let daily_swaps = store.list_daily_swap_stats_arc().unwrap_or_default();
+        (daily, daily_mix, daily_swaps)
     })
     .await
     .unwrap_or_default();
@@ -2248,12 +2261,32 @@ pub async fn charts_page(State(state): State<AppState>) -> Response {
             .iter()
             .map(|(_, d)| (d.issued_atoms as f64) / 1e8)
             .collect();
+        let staked_vals: Vec<f64> = daily
+            .iter()
+            .map(|(_, d)| (d.end_staked_atoms as f64) / 1e8)
+            .collect();
+        let treasury_vals: Vec<f64> = daily
+            .iter()
+            .map(|(_, d)| (d.end_treasury_balance_atoms as f64) / 1e8)
+            .collect();
 
-        let specs: [(&'static str, &'static str, Vec<f64>, bool); 4] = [
+        let specs: [(&'static str, &'static str, Vec<f64>, bool); 6] = [
             ("Daily Transactions", "#2ed6a1", tx_vals, false),
             ("Blocks Mined / Day", "#5ba8ff", blk_vals, false),
             ("Daily Ticket Purchases", "#36c5e0", ticket_vals, false),
             ("Daily Issuance (DCR)", "#9b8cff", issued_vals, true),
+            (
+                "Staked Supply (Locked in Tickets, DCR)",
+                "#2ed6a1",
+                staked_vals,
+                true,
+            ),
+            (
+                "Decentralized Treasury Balance (DCR)",
+                "#5ba8ff",
+                treasury_vals,
+                true,
+            ),
         ];
 
         for (title, color, vals, is_dcr) in specs {
@@ -2306,10 +2339,158 @@ pub async fn charts_page(State(state): State<AppState>) -> Response {
         }
     }
 
+    if !daily_swaps.is_empty() {
+        let swap_vol_vals: Vec<f64> = daily_swaps
+            .iter()
+            .map(|(_, d)| (d.redeem_atoms as f64) / 1e8)
+            .collect();
+        let (line_pts, area_pts, min_v, max_v) = build_svg_series(&swap_vol_vals, 600.0, 220.0);
+        let latest = swap_vol_vals.last().copied().unwrap_or(0.0);
+        charts.push(ChartCard {
+            title: "Daily Atomic Swap Volume (DCR)",
+            color: "#36c5e0",
+            line_pts,
+            area_pts,
+            min_fmt: fmt_float(min_v, 2),
+            max_fmt: fmt_float(max_v, 2),
+            latest_fmt: fmt_float(latest, 2),
+        });
+    }
+
     render_html(&ChartsTemplate {
         chrome: state.chrome("Charts", "charts"),
         day_count,
         charts,
+    })
+}
+
+// ── Rich List (/richlist) ────────────────────────────────────────────────────
+
+struct RichAddressRow {
+    rank: usize,
+    address: String,
+    kind_label: &'static str,
+    balance_dcr: String,
+    balance_usd: Option<String>,
+    supply_pct: String,
+    utxo_count: u64,
+    tx_count: u64,
+}
+
+struct WealthBracketRow {
+    label: String,
+    address_count: u64,
+    addr_pct: String,
+    balance_dcr: String,
+    supply_pct: String,
+    bar_pct: String,
+}
+
+#[derive(Template)]
+#[template(path = "richlist.html")]
+struct RichlistTemplate {
+    chrome: Chrome,
+    funded_address_count: u64,
+    live_utxo_count: u64,
+    total_issued_dcr: String,
+    top_combined_dcr: String,
+    top_combined_pct: String,
+    has_usd: bool,
+    brackets: Vec<WealthBracketRow>,
+    rows: Vec<RichAddressRow>,
+}
+
+#[allow(clippy::cast_precision_loss)]
+pub async fn richlist_page(State(state): State<AppState>) -> Response {
+    let store = Arc::clone(&state.store);
+    let network = state.network;
+    let (summary, rich_raw, dist_raw) = tokio::task::spawn_blocking(move || {
+        let summary = store.chain_summary().unwrap_or_default();
+        let rich = store.list_rich_addresses(100).unwrap_or_default();
+        let dist = store.wealth_distribution_arc().unwrap_or_default();
+        (summary, rich, dist)
+    })
+    .await
+    .unwrap_or_default();
+
+    let issued = summary.total_issued_atoms;
+    let funded = summary.funded_address_count;
+    let dcr_usd = state
+        .live_price()
+        .as_deref()
+        .and_then(PriceSnapshot::dcr_usd_price);
+
+    let top_combined_atoms: u64 = rich_raw
+        .iter()
+        .fold(0u64, |acc, (_, t)| acc.saturating_add(t.balance_atoms));
+    let top_combined_pct = if issued > 0 {
+        (top_combined_atoms as f64 / issued as f64) * 100.0
+    } else {
+        0.0
+    };
+
+    let rows: Vec<RichAddressRow> = rich_raw
+        .into_iter()
+        .enumerate()
+        .map(|(i, (ak, totals))| {
+            let pct = if issued > 0 {
+                (totals.balance_atoms as f64 / issued as f64) * 100.0
+            } else {
+                0.0
+            };
+            RichAddressRow {
+                rank: i + 1,
+                address: ak.to_address_string(network).unwrap_or_default(),
+                kind_label: ak.kind_label(),
+                balance_dcr: fmt_dcr(totals.balance_atoms),
+                balance_usd: dcr_usd.map(|u| fmt_atoms_usd(totals.balance_atoms, u)),
+                supply_pct: fmt_float(pct, 2),
+                utxo_count: totals.utxo_count,
+                tx_count: totals.tx_count,
+            }
+        })
+        .collect();
+
+    let max_bracket_atoms = dist_raw.iter().map(|b| b.balance_atoms).max().unwrap_or(0);
+    let brackets: Vec<WealthBracketRow> = dist_raw
+        .iter()
+        .map(|b| {
+            let addr_pct = if funded > 0 {
+                (b.address_count as f64 / funded as f64) * 100.0
+            } else {
+                0.0
+            };
+            let supply_pct = if issued > 0 {
+                (b.balance_atoms as f64 / issued as f64) * 100.0
+            } else {
+                0.0
+            };
+            let rel_pct = if max_bracket_atoms > 0 {
+                (b.balance_atoms as f64 / max_bracket_atoms as f64) * 100.0
+            } else {
+                0.0
+            };
+            WealthBracketRow {
+                label: b.label.clone(),
+                address_count: b.address_count,
+                addr_pct: fmt_float(addr_pct, 1),
+                balance_dcr: fmt_dcr_short(b.balance_atoms),
+                supply_pct: fmt_float(supply_pct, 2),
+                bar_pct: format!("{:.1}", rel_pct.clamp(0.0, 100.0)),
+            }
+        })
+        .collect();
+
+    render_html(&RichlistTemplate {
+        chrome: state.chrome("Rich List", "richlist"),
+        funded_address_count: funded,
+        live_utxo_count: summary.live_utxo_count,
+        total_issued_dcr: fmt_dcr_short(issued),
+        top_combined_dcr: fmt_dcr_short(top_combined_atoms),
+        top_combined_pct: fmt_float(top_combined_pct, 1),
+        has_usd: dcr_usd.is_some(),
+        brackets,
+        rows,
     })
 }
 

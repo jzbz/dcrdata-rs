@@ -81,6 +81,15 @@ pub const MAINNET_CHECKPOINTS: &[Checkpoint] = &[
             0xdc, 0x84, 0x1b, 0xbc,
         ],
     },
+    // Block 1,140,000: 9d6775e14d64f800da39a3d47c8d30d40e318a768745386f6393229d999ecd64
+    Checkpoint {
+        height: 1_140_000,
+        hash: [
+            0x64, 0xcd, 0x9e, 0x99, 0x9d, 0x22, 0x93, 0x63, 0x6f, 0x38, 0x45, 0x87, 0x76, 0x8a,
+            0x31, 0x0e, 0xd4, 0x30, 0x8d, 0x7c, 0xd4, 0xa3, 0x39, 0xda, 0x00, 0xf8, 0x64, 0x4d,
+            0xe1, 0x75, 0x67, 0x9d,
+        ],
+    },
 ];
 
 /// Testnet3 checkpoints: historical agenda anchor heights pinned in `dcrd` / `dcroxide`.
@@ -207,4 +216,22 @@ pub fn add_u256_be(a: [u8; 32], b: [u8; 32]) -> [u8; 32] {
         return [0xff; 32];
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mainnet_checkpoints_are_strictly_ascending_and_latest_matches_hex() {
+        for pair in MAINNET_CHECKPOINTS.windows(2) {
+            assert!(pair[0].height < pair[1].height);
+        }
+        let latest = MAINNET_CHECKPOINTS.last().unwrap();
+        assert_eq!(latest.height, 1_140_000);
+        assert_eq!(
+            Hash(latest.hash).to_string(),
+            "9d6775e14d64f800da39a3d47c8d30d40e318a768745386f6393229d999ecd64"
+        );
+    }
 }

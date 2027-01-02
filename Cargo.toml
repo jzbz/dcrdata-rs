@@ -33,14 +33,14 @@ similar_names = "allow"
 return_self_not_must_use = "allow"
 
 [workspace.dependencies]
-dcroxide-chaincfg = { git = "https://github.com/jzbz/dcroxide", rev = "0fe944ac0683fd256129150b05d6f42e99be428a" }
-dcroxide-chainhash = { git = "https://github.com/jzbz/dcroxide", rev = "0fe944ac0683fd256129150b05d6f42e99be428a" }
-dcroxide-crypto = { git = "https://github.com/jzbz/dcroxide", rev = "0fe944ac0683fd256129150b05d6f42e99be428a" }
-dcroxide-dcrec = { git = "https://github.com/jzbz/dcroxide", rev = "0fe944ac0683fd256129150b05d6f42e99be428a" }
-dcroxide-stake = { git = "https://github.com/jzbz/dcroxide", rev = "0fe944ac0683fd256129150b05d6f42e99be428a", default-features = false, features = ["precomputed-tables"] }
-dcroxide-standalone = { git = "https://github.com/jzbz/dcroxide", rev = "0fe944ac0683fd256129150b05d6f42e99be428a" }
-dcroxide-txscript = { git = "https://github.com/jzbz/dcroxide", rev = "0fe944ac0683fd256129150b05d6f42e99be428a" }
-dcroxide-wire = { git = "https://github.com/jzbz/dcroxide", rev = "0fe944ac0683fd256129150b05d6f42e99be428a" }
+dcroxide-chaincfg = { git = "https://github.com/jzbz/dcroxide", rev = "7d67252f115a648cad4ff8dbf62dd0b16cd88157" }
+dcroxide-chainhash = { git = "https://github.com/jzbz/dcroxide", rev = "7d67252f115a648cad4ff8dbf62dd0b16cd88157" }
+dcroxide-crypto = { git = "https://github.com/jzbz/dcroxide", rev = "7d67252f115a648cad4ff8dbf62dd0b16cd88157" }
+dcroxide-dcrec = { git = "https://github.com/jzbz/dcroxide", rev = "7d67252f115a648cad4ff8dbf62dd0b16cd88157" }
+dcroxide-stake = { git = "https://github.com/jzbz/dcroxide", rev = "7d67252f115a648cad4ff8dbf62dd0b16cd88157", default-features = false, features = ["precomputed-tables"] }
+dcroxide-standalone = { git = "https://github.com/jzbz/dcroxide", rev = "7d67252f115a648cad4ff8dbf62dd0b16cd88157" }
+dcroxide-txscript = { git = "https://github.com/jzbz/dcroxide", rev = "7d67252f115a648cad4ff8dbf62dd0b16cd88157" }
+dcroxide-wire = { git = "https://github.com/jzbz/dcroxide", rev = "7d67252f115a648cad4ff8dbf62dd0b16cd88157" }
 
 dcrdata-db = { path = "crates/dcrdata-db" }
 dcrdata-sync = { path = "crates/dcrdata-sync" }

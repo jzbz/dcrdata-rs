@@ -294,7 +294,7 @@ async fn main() {
 
     if matches!(cli.command, Command::Status) {
         match ChainStore::read_status_read_only(&cli.data_dir) {
-            Ok((s, mix_backfilled, mix, swaps)) => {
+            Ok((s, mix, swaps)) => {
                 let crawled_count = if cli.data_dir.join("crawler.redb").is_file() {
                     CrawlerStore::node_count_read_only(&cli.data_dir).unwrap_or(0)
                 } else {
@@ -313,12 +313,18 @@ async fn main() {
                         .map_or_else(|| "none".into(), |h| h.to_string()),
                     Hash(s.indexed_hash)
                 );
-                println!("total_txs:      {}", s.total_txs);
+                println!(
+                    "total_txs:      {} (utxos={} funded_addrs={})",
+                    s.total_txs, s.live_utxo_count, s.funded_address_count
+                );
                 println!("total_issued:   {} DCR", fmt_dcr(s.total_issued_atoms));
                 println!(
-                    "staking:        sbits={} DCR pool={} tickets={} votes={} revocations={}",
+                    "staking:        staked={} DCR ({:.1}%) sbits={} DCR pool={} live_tickets={} tickets={} votes={} revocations={}",
+                    fmt_dcr(s.staked_atoms),
+                    s.staked_percent(),
                     fmt_dcr(s.current_sbits),
                     s.current_pool_size,
+                    s.live_ticket_count,
                     s.total_tickets,
                     s.total_votes,
                     s.total_revocations
@@ -330,20 +336,14 @@ async fn main() {
                     s.treasury_tadd_count,
                     s.treasury_tspend_count
                 );
-                if s.indexed_height.is_some() && mix_backfilled != s.indexed_height {
-                    println!(
-                        "mixing:         backfill pending (run `dcrdata serve` or `dcrdata sync` to build)"
-                    );
-                } else {
-                    println!(
-                        "mixing:         anon_set={} DCR ({:.1}%) mixed_tickets={} mixes={} splits={}",
-                        fmt_dcr(mix.anonymity_set_atoms),
-                        mix.mixed_percent(s.total_issued_atoms),
-                        mix.mixed_ticket_count,
-                        mix.total_mix_txs,
-                        mix.total_mixed_split_txs
-                    );
-                }
+                println!(
+                    "mixing:         anon_set={} DCR ({:.1}%) mixed_tickets={} mixes={} splits={}",
+                    fmt_dcr(mix.anonymity_set_atoms),
+                    mix.mixed_percent(s.total_issued_atoms),
+                    mix.mixed_ticket_count,
+                    mix.total_mix_txs,
+                    mix.total_mixed_split_txs
+                );
                 println!(
                     "swaps:          redeemed={} DCR ({}) refunded={} DCR ({})",
                     fmt_dcr(swaps.total_redeem_atoms),
@@ -522,10 +522,6 @@ async fn main() {
             } else {
                 None
             };
-            if let Err(e) = store.backfill_mixing() {
-                error!("failed backfilling StakeShuffle mixing index: {e}");
-                std::process::exit(1);
-            }
             if let Err(e) = store.sync_spv_headers() {
                 warn!("failed pre-syncing spv_headers.dat at startup: {e}");
             }
@@ -774,10 +770,6 @@ async fn main() {
             headers_only,
             once,
         } => {
-            if let Err(e) = store.backfill_mixing() {
-                error!("failed backfilling StakeShuffle mixing index: {e}");
-                std::process::exit(1);
-            }
             if let Err(e) = store.sync_spv_headers() {
                 warn!("failed pre-syncing spv_headers.dat at startup: {e}");
             }

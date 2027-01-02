@@ -10,6 +10,12 @@
 
 <section class="kpi-grid kpi-grid-3">
   <div class="kpi">
+    <div class="label">Staked Supply (Locked in Tickets)</div>
+    <div class="value">{{ staked_dcr }} <span class="text-muted" style="font-size:13px">DCR</span></div>
+    <div class="sub">{% if let Some(u) = staked_usd %}≈ {{ u }} · {% endif %}{{ staked_percent }}% of circulating · {{ live_ticket_count }} live UTXOs</div>
+    <div class="bar mt-2"><div class="bar-fill" style="width:{{ staked_bar_pct }}%"></div></div>
+  </div>
+  <div class="kpi">
     <div class="label">Ticket Price (sBits)</div>
     <div class="value">{{ ticket_price_dcr }} <span class="text-muted" style="font-size:13px">DCR</span></div>
     <div class="sub">{% if let Some(u) = ticket_price_usd %}≈ {{ u }}{% if let Some(b) = ticket_price_btc %} ({{ b }}){% endif %} · {% endif %}Window size {{ window_size|commas }} blocks</div>
@@ -17,12 +23,7 @@
   <div class="kpi">
     <div class="label">Live Ticket Pool</div>
     <div class="value">{{ pool_size }}</div>
-    <div class="sub">Target pool {{ target_pool_size }} tickets</div>
-  </div>
-  <div class="kpi">
-    <div class="label">Stake Version</div>
-    <div class="value">v{{ stake_version }}</div>
-    <div class="sub">Maturity {{ ticket_maturity|commas }} · Expiry {{ ticket_expiry|commas }} blks</div>
+    <div class="sub">Target {{ target_pool_size }} · v{{ stake_version }} · maturity {{ ticket_maturity|commas }} / expiry {{ ticket_expiry|commas }}</div>
   </div>
   <div class="kpi">
     <div class="label">Indexed Tickets (SStx)</div>
